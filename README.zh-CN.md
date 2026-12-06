@@ -16,13 +16,13 @@
 以下截图均在 Apple Silicon macOS 上连接真实 HAROGIC SAN-90 硬件，运行 **Harogic WebSA Desktop v1.12.34** 实时采集。
 
 ### 扫频频谱模式（SWP — Full Span，9 kHz – 9 GHz）
-![SWP 全跨度扫频频谱](docs/screenshots/swp-full-span.png)
+![SWP 全跨度扫频频谱](docs/screenshots/zh-CN/swp-full-span.png)
 
-### 实时频谱分析模式（RTA — 870 MHz 中心频率，50.8 MHz 带宽）
-![RTA 870 MHz 50 MHz 带宽](docs/screenshots/rta-870mhz-50m.png)
+### 实时频谱分析模式（RTA — 874 MHz 中心频率，25.4 MHz 带宽）
+![RTA 874 MHz 25.4 MHz 带宽](docs/screenshots/zh-CN/rta-874mhz-25.4m.png)
 
-### 宽带 SDR 接收与瀑布图（101.7 MHz WFM，6.25 MHz IQ 带宽）
-![SDR 101.7 MHz 瀑布图](docs/screenshots/sdr-101.7mhz-waterfall.png)
+### 宽带 SDR 接收与瀑布图（21 MHz 中心频率，3.13 MHz IQ 带宽）
+![SDR 21 MHz 瀑布图](docs/screenshots/zh-CN/sdr-21mhz-waterfall.png)
 
 ---
 

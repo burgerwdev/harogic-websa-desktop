@@ -18,11 +18,11 @@ Captured directly from a live HAROGIC SAN-90 running **Harogic WebSA Desktop v1.
 ### Sweep Spectrum Mode (Full Span, 9 kHz – 9 GHz)
 ![Sweep Spectrum Mode Full Span](docs/screenshots/swp-full-span.png)
 
-### Real-Time Spectrum Analyzer (RTA — 870 MHz Center, 50.8 MHz Span)
-![RTA Mode 870 MHz 50 MHz Span](docs/screenshots/rta-870mhz-50m.png)
+### Real-Time Spectrum Analyzer (RTA — 874 MHz Center, 25.4 MHz Span)
+![RTA Mode 874 MHz 25.4 MHz Span](docs/screenshots/rta-874mhz-25.4m.png)
 
-### Wideband SDR Mode with Waterfall (101.7 MHz WFM, 6.25 MHz IQ Bandwidth)
-![SDR Mode 101.7 MHz Waterfall](docs/screenshots/sdr-101.7mhz-waterfall.png)
+### Wideband SDR Mode with Waterfall (21 MHz Center, 3.13 MHz IQ Bandwidth)
+![SDR Mode 21 MHz Waterfall](docs/screenshots/sdr-21mhz-waterfall.png)
 
 ---
 
