@@ -1,0 +1,20 @@
+# Build outputs, downloaded caches, and local staging artifacts
+build/
+dist/
+out/
+.cache/
+
+# Rust / Tauri build artifacts
+desktop/src-tauri/target/
+desktop/src-tauri/gen/schemas/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

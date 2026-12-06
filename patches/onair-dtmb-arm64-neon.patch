@@ -1,0 +1,322 @@
+diff --git a/core/src/dtmb/dtmb_ldpc.cpp b/core/src/dtmb/dtmb_ldpc.cpp
+index 0cce288..60df474 100644
+--- a/core/src/dtmb/dtmb_ldpc.cpp
++++ b/core/src/dtmb/dtmb_ldpc.cpp
+@@ -12,6 +12,8 @@
+ #include <type_traits>
+ #if defined(__SSE2__) && !defined(DECT2_NO_SIMD)
+ #include <xmmintrin.h>
++#elif defined(__ARM_NEON) && !defined(DECT2_NO_SIMD)
++#include <arm_neon.h>
+ #endif
+ 
+ namespace dect2::dtmb {
+@@ -201,8 +203,76 @@ int LdpcCode::syndromeWeight(const uint8_t* word) const {
+     return bad;
+ }
+ 
++#if defined(__ARM_NEON) && !defined(DECT2_NO_SIMD)
++namespace {
++constexpr size_t kLvStride = 256; // mirrored [0..126] + [127..253] for zero-gather rotated NEON loads
++
++inline void copyFloatsNeon(float* __restrict dst, const float* __restrict src, int n) {
++    if (n >= 4) {
++        int i = 0;
++        for (; i <= n - 16; i += 16) {
++            float32x4_t v0 = vld1q_f32(src + i);
++            float32x4_t v1 = vld1q_f32(src + i + 4);
++            float32x4_t v2 = vld1q_f32(src + i + 8);
++            float32x4_t v3 = vld1q_f32(src + i + 12);
++            vst1q_f32(dst + i, v0);
++            vst1q_f32(dst + i + 4, v1);
++            vst1q_f32(dst + i + 8, v2);
++            vst1q_f32(dst + i + 12, v3);
++        }
++        for (; i <= n - 4; i += 4) vst1q_f32(dst + i, vld1q_f32(src + i));
++        if (i < n) vst1q_f32(dst + n - 4, vld1q_f32(src + n - 4));
++    } else {
++        for (int i = 0; i < n; i++) dst[i] = src[i];
++    }
++}
++
++inline float32x4_t softplusNegNeon(float32x4_t t) {
++    const float32x4_t zero = vdupq_n_f32(0.f);
++    const float32x4_t a = vmaxq_f32(
++        vfmsq_f32(vdupq_n_f32(0.6854f), vdupq_n_f32(0.4378f), t),
++        vfmsq_f32(vdupq_n_f32(0.5822f), vdupq_n_f32(0.2689f), t));
++    const float32x4_t b = vmaxq_f32(
++        vfmsq_f32(vdupq_n_f32(0.3653f), vdupq_n_f32(0.1192f), t),
++        vfmsq_f32(vdupq_n_f32(0.1323f), vdupq_n_f32(0.0293f), t));
++    return vmaxq_f32(zero, vmaxq_f32(a, b));
++}
++
++inline float32x4_t boxMin1Neon(float32x4_t m1, float32x4_t m2) {
++    const float32x4_t c = vsubq_f32(vaddq_f32(m1, softplusNegNeon(vaddq_f32(m1, m2))),
++                                    softplusNegNeon(vsubq_f32(m2, m1)));
++    return vmaxq_f32(vdupq_n_f32(0.f), c);
++}
++
++inline void packHardNeon(const float* __restrict u, uint64_t& w0, uint64_t& w1) {
++    static const uint8_t kBitW[16] = {1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128};
++    const uint8x16_t bitw = vld1q_u8(kBitW);
++    uint8_t bytes[16];
++    for (int g = 0; g < 8; g++) {
++        const float* p = u + g * 16;
++        uint32x4_t m0 = vcltzq_f32(vld1q_f32(p + 0));
++        uint32x4_t m1 = vcltzq_f32(vld1q_f32(p + 4));
++        uint32x4_t m2 = vcltzq_f32(vld1q_f32(p + 8));
++        uint32x4_t m3 = vcltzq_f32(vld1q_f32(p + 12));
++        uint16x8_t n01 = vcombine_u16(vmovn_u32(m0), vmovn_u32(m1));
++        uint16x8_t n23 = vcombine_u16(vmovn_u32(m2), vmovn_u32(m3));
++        uint8x16_t b16 = vandq_u8(vcombine_u8(vmovn_u16(n01), vmovn_u16(n23)), bitw);
++        bytes[g * 2 + 0] = vaddv_u8(vget_low_u8(b16));
++        bytes[g * 2 + 1] = vaddv_u8(vget_high_u8(b16));
++    }
++    std::memcpy(&w0, bytes, 8);
++    std::memcpy(&w1, bytes + 8, 8);
++    w1 &= kMaskHi;
++}
++} // namespace
++#endif
++
+ LdpcCode::Decoder::Decoder(const LdpcCode& code) : code_(code) {
++#if defined(__ARM_NEON) && !defined(DECT2_NO_SIMD)
++    lv_.assign(59 * kLvStride, 0.f);
++#else
+     lv_.assign(59 * 128, 0.f);
++#endif
+     r_.assign((size_t)code.blocks_.size() * 128, 0.f);
+     size_t maxDeg = 0;
+     for (const auto& r : code.rows_) maxDeg = std::max(maxDeg, r.size());
+@@ -212,6 +282,222 @@ LdpcCode::Decoder::Decoder(const LdpcCode& code) : code_(code) {
+ 
+ // The decoder body is compiled twice on x86-64 (baseline and AVX2 + FMA, picked at run time, see dect2/dsp/simd.h): the planar 128 lane loops below
+ // are written to be vectorised by the compiler.
++#if defined(__ARM_NEON) && !defined(DECT2_NO_SIMD)
++DECT2_SIMD_MEMBER_BODY LdpcCode::Result LdpcCode::Decoder::decodeBody(const float* llr, uint8_t* info, int maxIter, float alpha, bool boxCorr) {
++    const int c = code_.c_, e = code_.e_;
++    constexpr int Z = kLdpcZ;
++    constexpr float kClip = 1000.f;
++    const float32x4_t vClip = vdupq_n_f32(kClip);
++    const float32x4_t vNegClip = vdupq_n_f32(-kClip);
++    const float32x4_t vZero = vdupq_n_f32(0.f);
++
++    // Check mostly-erased input first before populating lv_ (exact same early exit as scalar path)
++    int zeros = 0;
++    {
++        uint32x4_t zacc = vdupq_n_u32(0);
++        int i = 0;
++        for (; i <= kLdpcSent - 16; i += 16) {
++            uint32x4_t z0 = vshrq_n_u32(vceqq_f32(vld1q_f32(llr + i + 0), vZero), 31);
++            uint32x4_t z1 = vshrq_n_u32(vceqq_f32(vld1q_f32(llr + i + 4), vZero), 31);
++            uint32x4_t z2 = vshrq_n_u32(vceqq_f32(vld1q_f32(llr + i + 8), vZero), 31);
++            uint32x4_t z3 = vshrq_n_u32(vceqq_f32(vld1q_f32(llr + i + 12), vZero), 31);
++            zacc = vaddq_u32(zacc, vaddq_u32(vaddq_u32(z0, z1), vaddq_u32(z2, z3)));
++        }
++        zeros = (int)vaddvq_u32(zacc);
++        for (; i < kLdpcSent; i++) zeros += llr[i] == 0.f;
++    }
++
++    // Load clipped LLRs into mirrored lv_ (col * 256: [0..126] and [127..253])
++    for (int col = 0; col < 59; col++) {
++        float* __restrict lv = &lv_[(size_t)col * kLvStride];
++        if (col == 0) {
++            for (int i = 0; i < 5; i++) lv[i] = 0.f;
++            for (int i = 5; i < Z; i++) lv[i] = std::max(-kClip, std::min(kClip, llr[i - 5]));
++        } else {
++            const float* __restrict s = llr + col * Z - 5;
++            int i = 0;
++            for (; i <= Z - 16; i += 16) {
++                vst1q_f32(lv + i + 0,  vmaxq_f32(vNegClip, vminq_f32(vClip, vld1q_f32(s + i + 0))));
++                vst1q_f32(lv + i + 4,  vmaxq_f32(vNegClip, vminq_f32(vClip, vld1q_f32(s + i + 4))));
++                vst1q_f32(lv + i + 8,  vmaxq_f32(vNegClip, vminq_f32(vClip, vld1q_f32(s + i + 8))));
++                vst1q_f32(lv + i + 12, vmaxq_f32(vNegClip, vminq_f32(vClip, vld1q_f32(s + i + 12))));
++            }
++            for (; i <= Z - 4; i += 4) vst1q_f32(lv + i, vmaxq_f32(vNegClip, vminq_f32(vClip, vld1q_f32(s + i))));
++            for (; i < Z; i++) lv[i] = std::max(-kClip, std::min(kClip, s[i]));
++        }
++        copyFloatsNeon(lv + Z, lv, Z);
++        lv[2 * Z] = 0.f;
++        lv[2 * Z + 1] = 0.f;
++    }
++
++    Result res;
++    auto emitInfo = [&] {
++        for (int j = 0; j < e; j++) {
++            const float* __restrict lv = &lv_[(size_t)(c + j) * kLvStride];
++            uint8_t t[128];
++            for (int i = 0; i < 128; i += 16) {
++                uint32x4_t m0 = vshrq_n_u32(vcltzq_f32(vld1q_f32(lv + i + 0)), 31);
++                uint32x4_t m1 = vshrq_n_u32(vcltzq_f32(vld1q_f32(lv + i + 4)), 31);
++                uint32x4_t m2 = vshrq_n_u32(vcltzq_f32(vld1q_f32(lv + i + 8)), 31);
++                uint32x4_t m3 = vshrq_n_u32(vcltzq_f32(vld1q_f32(lv + i + 12)), 31);
++                uint16x8_t n01 = vcombine_u16(vmovn_u32(m0), vmovn_u32(m1));
++                uint16x8_t n23 = vcombine_u16(vmovn_u32(m2), vmovn_u32(m3));
++                vst1q_u8(t + i, vcombine_u8(vmovn_u16(n01), vmovn_u16(n23)));
++            }
++            std::memcpy(info + j * Z, t, (size_t)Z);
++        }
++    };
++    if (zeros > kLdpcSent / 3) {
++        emitInfo();
++        res.iterations = 1;
++        return res;
++    }
++
++    uint64_t have = 0;
++    auto hardOf = [&](int col) {
++        if (!((have >> col) & 1)) {
++            packHardNeon(&lv_[(size_t)col * kLvStride], hard_[(size_t)col * 2], hard_[(size_t)col * 2 + 1]);
++            have |= 1ull << col;
++        }
++        return Bits{hard_[(size_t)col * 2], hard_[(size_t)col * 2 + 1]};
++    };
++    auto checks = [&](bool stopAtFirst) {
++        have = 0;
++        int bad = 0;
++        for (int row = 0; row < c; row++) {
++            Bits acc;
++            for (const Edge& ed : code_.rows_[(size_t)row]) acc = acc ^ rotr(hardOf(ed.col), ed.shift);
++            if (!zero(acc)) { bad++; if (stopAtFirst) break; }
++        }
++        return bad;
++    };
++    if (checks(true) == 0) {
++        res.ok = true;
++        res.iterations = 1;
++        emitInfo();
++        return res;
++    }
++
++    const float32x4_t vHuge = vdupq_n_f32(std::numeric_limits<float>::max());
++    const float32x4_t vAlpha = vdupq_n_f32(alpha);
++    const uint32x4_t vSignMask = vdupq_n_u32(0x80000000u);
++
++    auto runRow = [&](int row, auto firstIter, auto doBox) {
++        const auto& edges = code_.rows_[(size_t)row];
++        const int deg = (int)edges.size();
++        const int eBase = code_.edgeBase_[(size_t)row];
++        float* lvRot[32];
++        float* rPtr[32];
++        for (int b = 0; b < deg; b++) {
++            lvRot[b] = &lv_[(size_t)edges[(size_t)b].col * kLvStride + (size_t)edges[(size_t)b].shift];
++            rPtr[b]  = &r_[(size_t)(eBase + b) * 128];
++        }
++        alignas(16) float qt[32][16];
++        for (int i = 0; i < 128; i += 16) {
++            float32x4_t m1_0, m1_1, m1_2, m1_3;
++            float32x4_t m2_0 = vHuge, m2_1 = vHuge, m2_2 = vHuge, m2_3 = vHuge;
++            uint32x4_t sg_0, sg_1, sg_2, sg_3;
++            // Edge 0
++            {
++                const float* __restrict lp = lvRot[0] + i;
++                float32x4_t q0 = vld1q_f32(lp + 0), q1 = vld1q_f32(lp + 4), q2 = vld1q_f32(lp + 8), q3 = vld1q_f32(lp + 12);
++                if constexpr (!firstIter) {
++                    const float* __restrict rp = rPtr[0] + i;
++                    q0 = vsubq_f32(q0, vld1q_f32(rp + 0));
++                    q1 = vsubq_f32(q1, vld1q_f32(rp + 4));
++                    q2 = vsubq_f32(q2, vld1q_f32(rp + 8));
++                    q3 = vsubq_f32(q3, vld1q_f32(rp + 12));
++                }
++                vst1q_f32(qt[0] + 0, q0); vst1q_f32(qt[0] + 4, q1); vst1q_f32(qt[0] + 8, q2); vst1q_f32(qt[0] + 12, q3);
++                m1_0 = vabsq_f32(q0); m1_1 = vabsq_f32(q1); m1_2 = vabsq_f32(q2); m1_3 = vabsq_f32(q3);
++                sg_0 = vandq_u32(vreinterpretq_u32_f32(q0), vSignMask);
++                sg_1 = vandq_u32(vreinterpretq_u32_f32(q1), vSignMask);
++                sg_2 = vandq_u32(vreinterpretq_u32_f32(q2), vSignMask);
++                sg_3 = vandq_u32(vreinterpretq_u32_f32(q3), vSignMask);
++            }
++            // Edges 1..deg-1
++            for (int b = 1; b < deg; b++) {
++                const float* __restrict lp = lvRot[b] + i;
++                float32x4_t q0 = vld1q_f32(lp + 0), q1 = vld1q_f32(lp + 4), q2 = vld1q_f32(lp + 8), q3 = vld1q_f32(lp + 12);
++                if constexpr (!firstIter) {
++                    const float* __restrict rp = rPtr[b] + i;
++                    q0 = vsubq_f32(q0, vld1q_f32(rp + 0));
++                    q1 = vsubq_f32(q1, vld1q_f32(rp + 4));
++                    q2 = vsubq_f32(q2, vld1q_f32(rp + 8));
++                    q3 = vsubq_f32(q3, vld1q_f32(rp + 12));
++                }
++                vst1q_f32(qt[b] + 0, q0); vst1q_f32(qt[b] + 4, q1); vst1q_f32(qt[b] + 8, q2); vst1q_f32(qt[b] + 12, q3);
++                float32x4_t a0 = vabsq_f32(q0), a1 = vabsq_f32(q1), a2 = vabsq_f32(q2), a3 = vabsq_f32(q3);
++                m2_0 = vminq_f32(m2_0, vmaxq_f32(a0, m1_0)); m1_0 = vminq_f32(m1_0, a0);
++                m2_1 = vminq_f32(m2_1, vmaxq_f32(a1, m1_1)); m1_1 = vminq_f32(m1_1, a1);
++                m2_2 = vminq_f32(m2_2, vmaxq_f32(a2, m1_2)); m1_2 = vminq_f32(m1_2, a2);
++                m2_3 = vminq_f32(m2_3, vmaxq_f32(a3, m1_3)); m1_3 = vminq_f32(m1_3, a3);
++                sg_0 = veorq_u32(sg_0, vandq_u32(vreinterpretq_u32_f32(q0), vSignMask));
++                sg_1 = veorq_u32(sg_1, vandq_u32(vreinterpretq_u32_f32(q1), vSignMask));
++                sg_2 = veorq_u32(sg_2, vandq_u32(vreinterpretq_u32_f32(q2), vSignMask));
++                sg_3 = veorq_u32(sg_3, vandq_u32(vreinterpretq_u32_f32(q3), vSignMask));
++            }
++            float32x4_t c1_0 = m1_0, c1_1 = m1_1, c1_2 = m1_2, c1_3 = m1_3;
++            if constexpr (doBox) {
++                c1_0 = boxMin1Neon(m1_0, m2_0);
++                c1_1 = boxMin1Neon(m1_1, m2_1);
++                c1_2 = boxMin1Neon(m1_2, m2_2);
++                c1_3 = boxMin1Neon(m1_3, m2_3);
++            }
++            const float32x4_t m2a_0 = vmulq_f32(m2_0, vAlpha), c1a_0 = vmulq_f32(c1_0, vAlpha);
++            const float32x4_t m2a_1 = vmulq_f32(m2_1, vAlpha), c1a_1 = vmulq_f32(c1_1, vAlpha);
++            const float32x4_t m2a_2 = vmulq_f32(m2_2, vAlpha), c1a_2 = vmulq_f32(c1_2, vAlpha);
++            const float32x4_t m2a_3 = vmulq_f32(m2_3, vAlpha), c1a_3 = vmulq_f32(c1_3, vAlpha);
++            // Pass 2: compute new check messages & clamped updated posteriors directly into lvRot[b]
++            for (int b = 0; b < deg; b++) {
++                float32x4_t q0 = vld1q_f32(qt[b] + 0), q1 = vld1q_f32(qt[b] + 4), q2 = vld1q_f32(qt[b] + 8), q3 = vld1q_f32(qt[b] + 12);
++                float32x4_t v0 = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(vbslq_f32(vceqq_f32(vabsq_f32(q0), m1_0), m2a_0, c1a_0)), veorq_u32(sg_0, vandq_u32(vreinterpretq_u32_f32(q0), vSignMask))));
++                float32x4_t v1 = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(vbslq_f32(vceqq_f32(vabsq_f32(q1), m1_1), m2a_1, c1a_1)), veorq_u32(sg_1, vandq_u32(vreinterpretq_u32_f32(q1), vSignMask))));
++                float32x4_t v2 = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(vbslq_f32(vceqq_f32(vabsq_f32(q2), m1_2), m2a_2, c1a_2)), veorq_u32(sg_2, vandq_u32(vreinterpretq_u32_f32(q2), vSignMask))));
++                float32x4_t v3 = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(vbslq_f32(vceqq_f32(vabsq_f32(q3), m1_3), m2a_3, c1a_3)), veorq_u32(sg_3, vandq_u32(vreinterpretq_u32_f32(q3), vSignMask))));
++                float* __restrict rp = rPtr[b] + i;
++                vst1q_f32(rp + 0, v0); vst1q_f32(rp + 4, v1); vst1q_f32(rp + 8, v2); vst1q_f32(rp + 12, v3);
++                float* __restrict lp = lvRot[b] + i;
++                vst1q_f32(lp + 0,  vmaxq_f32(vNegClip, vminq_f32(vClip, vaddq_f32(q0, v0))));
++                vst1q_f32(lp + 4,  vmaxq_f32(vNegClip, vminq_f32(vClip, vaddq_f32(q1, v1))));
++                vst1q_f32(lp + 8,  vmaxq_f32(vNegClip, vminq_f32(vClip, vaddq_f32(q2, v2))));
++                vst1q_f32(lp + 12, vmaxq_f32(vNegClip, vminq_f32(vClip, vaddq_f32(q3, v3))));
++            }
++        }
++        // Re-mirror the two halves of each updated column [0..126] <-> [127..253] (zero overlap, 127 floats total per edge)
++        for (int b = 0; b < deg; b++) {
++            float* __restrict lv = &lv_[(size_t)edges[(size_t)b].col * kLvStride];
++            const int sh = edges[(size_t)b].shift;
++            if (sh > 0) copyFloatsNeon(lv, lv + Z, sh);
++            copyFloatsNeon(lv + Z + sh, lv + sh, Z - sh);
++        }
++    };
++
++    for (int iter = 1; iter <= maxIter; iter++) {
++        if (iter == 1) {
++            if (boxCorr) { for (int row = 0; row < c; row++) runRow(row, std::true_type{}, std::true_type{}); }
++            else         { for (int row = 0; row < c; row++) runRow(row, std::true_type{}, std::false_type{}); }
++        } else {
++            if (boxCorr) { for (int row = 0; row < c; row++) runRow(row, std::false_type{}, std::true_type{}); }
++            else         { for (int row = 0; row < c; row++) runRow(row, std::false_type{}, std::false_type{}); }
++        }
++        const int badRows = checks(iter != 4 && iter != 12 && iter < 12);
++        res.iterations = iter;
++        if (badRows == 0) { res.ok = true; break; }
++        if (iter == 4 || iter == 12) {
++            int weight = 0;
++            for (int row = 0; row < c; row++) {
++                Bits acc;
++                for (const Edge& ed : code_.rows_[(size_t)row]) acc = acc ^ rotr(hardOf(ed.col), ed.shift);
++                weight += std::popcount(acc.lo) + std::popcount(acc.hi);
++            }
++            if (weight > (iter == 4 ? code_.c_ * Z / 4 : code_.c_ * Z / 5)) break;
++        }
++    }
++    emitInfo();
++    return res;
++}
++#else
+ DECT2_SIMD_MEMBER_BODY LdpcCode::Result LdpcCode::Decoder::decodeBody(const float* llr, uint8_t* info, int maxIter, float alpha, bool boxCorr) {
+     const int c = code_.c_, e = code_.e_;
+     constexpr int Z = kLdpcZ;
+@@ -371,6 +657,8 @@ DECT2_SIMD_MEMBER_BODY LdpcCode::Result LdpcCode::Decoder::decodeBody(const floa
+     return res;
+ }
+ 
++#endif
++
+ DECT2_AVX2_TARGET LdpcCode::Result LdpcCode::Decoder::decodeAvx2(const float* llr, uint8_t* info, int maxIter, float alpha, bool boxCorr) { return decodeBody(llr, info, maxIter, alpha, boxCorr); }
+ 
+ LdpcCode::Result LdpcCode::Decoder::decode(const float* llr, uint8_t* info, int maxIter, float alpha, bool boxCorr) {

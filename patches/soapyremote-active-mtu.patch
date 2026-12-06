@@ -1,0 +1,117 @@
+diff -ruN a/server/ClientHandler.cpp b/server/ClientHandler.cpp
+--- a/server/ClientHandler.cpp	2020-07-21 04:03:41.000000000 +0800
++++ b/server/ClientHandler.cpp	2026-12-05 22:51:26.772566270 +0800
+@@ -454,7 +454,9 @@
+         unpacker & numElems;
+ 
+         auto &data = _streamData.at(streamId);
+-        packer & _dev->activateStream(data.stream, flags, timeNs, size_t(numElems));
++        const int actRet = _dev->activateStream(data.stream, flags, timeNs, size_t(numElems));
++        if (actRet == 0) data.active.store(true);
++        packer & actRet;
+     } break;
+ 
+     ////////////////////////////////////////////////////////////////////
+@@ -469,6 +471,7 @@
+         unpacker & timeNs;
+ 
+         auto &data = _streamData.at(streamId);
++        data.active.store(false);
+         packer & _dev->deactivateStream(data.stream, flags, timeNs);
+     } break;
+ 
+diff -ruN a/server/ServerStreamData.cpp b/server/ServerStreamData.cpp
+--- a/server/ServerStreamData.cpp	2020-07-21 04:03:41.000000000 +0800
++++ b/server/ServerStreamData.cpp	2026-12-05 22:51:26.772816090 +0800
+@@ -8,6 +8,7 @@
+ #include <SoapySDR/Device.hpp>
+ #include <SoapySDR/Logger.hpp>
+ #include <algorithm> //min
++#include <chrono>
+ #include <thread>
+ #include <vector>
+ #include <cassert>
+@@ -26,6 +27,7 @@
+     stream(nullptr),
+     chanMask(0),
+     priority(0.0),
++    active(false),
+     streamId(-1),
+     streamSock(nullptr),
+     statusSock(nullptr),
+@@ -157,8 +159,6 @@
+     long long timeNs = 0;
+     const auto elemSize = endpoint->getElemSize();
+     std::vector<void *> buffs(endpoint->getNumChans());
+-    const size_t mtuElems = device->getStreamMTU(stream);
+-
+     //loop forever until signaled done
+     //1) waits on the endpoint to become ready
+     //2) acquire the send buffer from the endpoint
+@@ -166,6 +166,15 @@
+     //4) release the buffer back to the endpoint (sends)
+     while (not done)
+     {
++        if (not active.load())
++        {
++            // Drain flow-control ACKs while inactive without polling an
++            // unactivated driver (drivers such as SoapyHarogic report MTU=0
++            // and return STREAM_ERROR before activateStream() completes).
++            endpoint->waitSend(10 * 1000);
++            std::this_thread::sleep_for(std::chrono::milliseconds(2));
++            continue;
++        }
+         if (not endpoint->waitSend(SOAPY_REMOTE_SOCKET_TIMEOUT_US)) continue;
+         ret = endpoint->acquireSend(handle, buffs.data());
+         if (ret < 0)
+@@ -180,12 +189,19 @@
+         size_t elemsRead = 0;
+         while (not done)
+         {
++            if (not active.load())
++            {
++                std::this_thread::sleep_for(std::chrono::milliseconds(2));
++                continue;
++            }
+             flags = 0; //flags is an in/out parameter and must be cleared for consistency
+-            const size_t numElems = std::min(mtuElems, elemsLeft);
++            const size_t mtuElems = device->getStreamMTU(stream);
++            const size_t numElems = (mtuElems > 0) ? std::min(mtuElems, elemsLeft) : elemsLeft;
+             ret = device->readStream(stream, buffs.data(), numElems, flags, timeNs, SOAPY_REMOTE_SOCKET_TIMEOUT_US);
+-            if (ret == SOAPY_SDR_TIMEOUT) continue;
++            if (ret == SOAPY_SDR_TIMEOUT or ret == 0) continue;
+             if (ret < 0)
+             {
++                if (not active.load()) continue;
+                 //ret will be propagated to remote endpoint
+                 break;
+             }
+@@ -194,6 +210,7 @@
+             incrementBuffs(buffs, ret, elemSize);
+             break;
+         }
++        if (done and elemsRead == 0 and ret <= 0) break;
+ 
+         //fill remaining buffer with no timeout
+         //This is a latency optimization to forward to the host ASAP,
+diff -ruN a/server/ServerStreamData.hpp b/server/ServerStreamData.hpp
+--- a/server/ServerStreamData.hpp	2020-07-21 04:03:41.000000000 +0800
++++ b/server/ServerStreamData.hpp	2026-12-05 22:51:26.758869844 +0800
+@@ -6,6 +6,7 @@
+ #include "ThreadPrioHelper.hpp"
+ #include <csignal> //sig_atomic_t
+ #include <string>
++#include <atomic>
+ #include <thread>
+ 
+ class SoapyStreamEndpoint;
+@@ -33,6 +34,9 @@
+     size_t chanMask;
+     double priority;
+ 
++    //tracks whether the client has activated the stream
++    std::atomic<bool> active;
++
+     //this ID identifies the stream to the remote host
+     int streamId;
+ 

@@ -1,0 +1,5 @@
+# Grant the active local desktop session read/write access to HAROGIC analyzers.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="367f", ATTR{idProduct}=="0001", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="6430", ATTR{idProduct}=="0001", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="6430", ATTR{idProduct}=="0003", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="6430", ATTR{idProduct}=="0005", TAG+="uaccess"

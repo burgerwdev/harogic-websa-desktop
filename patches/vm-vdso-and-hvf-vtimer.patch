@@ -1,0 +1,191 @@
+diff -ruN a/pkg/gvx/kernel_runner.go b/pkg/gvx/kernel_runner.go
+--- a/pkg/gvx/kernel_runner.go	2026-12-04 14:17:37.128244413 +0800
++++ b/pkg/gvx/kernel_runner.go	2026-12-04 19:32:54.584505276 +0800
+@@ -31,7 +31,6 @@
+ 	gvcontext "z.gfire.dev/gvx/pkg/context"
+ 	"z.gfire.dev/gvx/pkg/cpuid"
+ 	"z.gfire.dev/gvx/pkg/gvx/tuning"
+-	"z.gfire.dev/gvx/pkg/hostarch"
+ 	"z.gfire.dev/gvx/pkg/log"
+ 	"z.gfire.dev/gvx/pkg/memutil"
+ 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
+@@ -343,11 +342,7 @@
+ 	}
+ 
+ 	tk := kernel.NewTimekeeper()
+-	paramsRange, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
+-	if err != nil {
+-		return nil, nil, nil, nil, fmt.Errorf("gvx: allocate VDSO param page: %w", err)
+-	}
+-	vdsoParams := kernel.NewVDSOParamPage(mf, paramsRange)
++	vdsoParams := kernel.NewVDSOParamPage(mf, vdso.ParamsFileRange())
+ 	tk.SetClocks(sentrytime.NewCalibratedClocks(false), vdsoParams)
+ 
+ 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+diff -ruN a/pkg/sentry/platform/hvf/hv_darwin_arm64.go b/pkg/sentry/platform/hvf/hv_darwin_arm64.go
+--- a/pkg/sentry/platform/hvf/hv_darwin_arm64.go	2026-12-04 14:17:37.501152118 +0800
++++ b/pkg/sentry/platform/hvf/hv_darwin_arm64.go	2026-12-04 19:36:29.217306043 +0800
+@@ -84,9 +84,10 @@
+ 	vcpusExit        uintptr
+ 	vcpuGetReg       uintptr
+ 	vcpuSetReg       uintptr
+-	vcpuGetSysReg    uintptr
+-	vcpuSetSysReg    uintptr
+-	vcpuGetSimdFPReg uintptr
++	vcpuGetSysReg       uintptr
++	vcpuSetSysReg       uintptr
++	vcpuGetSimdFPReg    uintptr
++	vcpuSetVTimerOffset uintptr
+ }
+ 
+ func (s *hvSymbols) resolveArch(resolve func(string) (uintptr, error)) error {
+@@ -113,6 +114,8 @@
+ 	}
+ 	// The default IPA size query is optional.
+ 	s.vmConfigGetDefaultIPASize, _ = resolve("hv_vm_config_get_default_ipa_size")
++	// Align guest CNTVCT_EL0 with host mach_absolute_time() for VDSO clocks.
++	s.vcpuSetVTimerOffset, _ = resolve("hv_vcpu_set_vtimer_offset")
+ 	return nil
+ }
+ 
+@@ -210,6 +213,21 @@
+ 	return hvResult("hv_vcpu_set_sys_reg", r1)
+ }
+ 
++// hvSetVTimerOffset sets CNTVOFF_EL2 for the vCPU. Passing 0 aligns guest
++// CNTVCT_EL0 with host mach_absolute_time(), matching the counter domain
++// written to the VDSO parameter page by timekeeper.
++func hvSetVTimerOffset(id uint64, offset uint64) error {
++	s, err := loadSymbols()
++	if err != nil {
++		return err
++	}
++	if s.vcpuSetVTimerOffset == 0 {
++		return nil
++	}
++	r1, _, _ := darwinSyscall6(s.vcpuSetVTimerOffset, uintptr(id), uintptr(offset), 0, 0, 0, 0)
++	return hvResult("hv_vcpu_set_vtimer_offset", r1)
++}
++
+ // hvGetSimdFPReg reads one 128-bit Q register. The framework passes the
+ // register through a pointer for the getter only. The setter takes a vector
+ // argument that integer-only calls cannot supply, so the stub restores the
+diff -ruN a/pkg/sentry/platform/hvf/vcpu_darwin_arm64.go b/pkg/sentry/platform/hvf/vcpu_darwin_arm64.go
+--- a/pkg/sentry/platform/hvf/vcpu_darwin_arm64.go	2026-12-04 14:17:37.504150133 +0800
++++ b/pkg/sentry/platform/hvf/vcpu_darwin_arm64.go	2026-12-04 19:36:29.228306529 +0800
+@@ -122,6 +122,9 @@
+ 			return err
+ 		}
+ 	}
++	if err := hvSetVTimerOffset(w.id, 0); err != nil {
++		return err
++	}
+ 	if err := w.readIDRegisters(); err != nil {
+ 		return err
+ 	}
+diff -ruN a/pkg/sentry/time/clock_darwin_arm64.s b/pkg/sentry/time/clock_darwin_arm64.s
+--- a/pkg/sentry/time/clock_darwin_arm64.s	2026-12-04 14:17:37.621266908 +0800
++++ b/pkg/sentry/time/clock_darwin_arm64.s	2026-12-04 19:42:29.566983366 +0800
+@@ -9,3 +9,11 @@
+ 	MOVD	$·clockGettimeNsecNpTrampoline(SB), R0
+ 	MOVD	R0, ret+0(FP)
+ 	RET
++
++TEXT ·machAbsoluteTimeTrampoline(SB),NOSPLIT,$0-0
++	JMP	libc_mach_absolute_time(SB)
++
++TEXT ·addrOfMachAbsoluteTime(SB),NOSPLIT,$0-8
++	MOVD	$·machAbsoluteTimeTrampoline(SB), R0
++	MOVD	R0, ret+0(FP)
++	RET
+diff -ruN a/pkg/sentry/time/rdtsc_asm.go b/pkg/sentry/time/rdtsc_asm.go
+--- a/pkg/sentry/time/rdtsc_asm.go	1970-01-01 08:00:00.000000000 +0800
++++ b/pkg/sentry/time/rdtsc_asm.go	2026-12-04 19:42:29.525982419 +0800
+@@ -0,0 +1,6 @@
++//go:build !(darwin && arm64)
++
++package time
++
++// Rdtsc reads the hardware cycle counter (RDTSC on amd64, CNTVCT_EL0 on non-darwin arm64).
++func Rdtsc() TSCValue
+diff -ruN a/pkg/sentry/time/sampler.go b/pkg/sentry/time/sampler.go
+--- a/pkg/sentry/time/sampler.go	2026-12-04 14:17:37.622147098 +0800
++++ b/pkg/sentry/time/sampler.go	2026-12-04 19:42:29.507982004 +0800
+@@ -37,17 +37,6 @@
+ // TSCValue is a value from the TSC.
+ type TSCValue int64
+ 
+-// Rdtsc reads the TSC.
+-//
+-// Intel SDM, Vol 3, Ch 17.15:
+-// "The RDTSC instruction reads the time-stamp counter and is guaranteed to
+-// return a monotonically increasing unique value whenever executed, except for
+-// a 64-bit counter wraparound. Intel guarantees that the time-stamp counter
+-// will not wraparound within 10 years after being reset."
+-//
+-// We use int64, so we have 5 years before wrap-around.
+-func Rdtsc() TSCValue
+-
+ // ReferenceNS are nanoseconds in the reference clock domain.
+ // int64 gives us ~290 years before this overflows.
+ type ReferenceNS int64
+diff -ruN a/pkg/sentry/time/tsc_arm64.s b/pkg/sentry/time/tsc_arm64.s
+--- a/pkg/sentry/time/tsc_arm64.s	2026-12-04 14:17:37.623105416 +0800
++++ b/pkg/sentry/time/tsc_arm64.s	2026-12-04 19:42:29.540982766 +0800
+@@ -14,13 +14,6 @@
+ 
+ #include "textflag.h"
+ 
+-TEXT ·Rdtsc(SB),NOSPLIT,$0-8
+-	// Get the virtual counter.
+-	ISB	$15
+-	WORD	$0xd53be040     //MRS	CNTVCT_EL0, R0
+-	MOVD	R0, ret+0(FP)
+-	RET
+-
+ TEXT ·getCNTFRQ(SB),NOSPLIT,$0-8
+ 	// Get the virtual counter frequency.
+ 	WORD	$0xd53be000     //MRS	CNTFRQ_EL0, R0
+diff -ruN a/pkg/sentry/time/tsc_darwin_arm64.go b/pkg/sentry/time/tsc_darwin_arm64.go
+--- a/pkg/sentry/time/tsc_darwin_arm64.go	2026-12-04 14:17:37.623174024 +0800
++++ b/pkg/sentry/time/tsc_darwin_arm64.go	2026-12-04 19:42:29.581983712 +0800
+@@ -16,8 +16,23 @@
+ 
+ package time
+ 
+-// ReadCounterTicks returns the virtual counter CNTVCT_EL0. It advances at
+-// CounterFrequencyHz and is the counter that mach_absolute_time reads.
++func machAbsoluteTimeTrampoline()
++func addrOfMachAbsoluteTime() uintptr
++
++//go:cgo_import_dynamic libc_mach_absolute_time mach_absolute_time "/usr/lib/libSystem.B.dylib"
++
++var machAbsoluteTimeAddr = addrOfMachAbsoluteTime()
++
++// Rdtsc returns mach_absolute_time() on darwin/arm64. On Apple Silicon host EL0,
++// raw CNTVCT_EL0 equals mach_continuous_time() (which advances during host sleep),
++// whereas HVF guest CNTVCT_EL0 with vtimer_offset=0 equals mach_absolute_time()
++// and CLOCK_UPTIME_RAW also counts mach_absolute_time().
++func Rdtsc() TSCValue {
++	t, _, _ := darwinRawSyscall6(machAbsoluteTimeAddr, 0, 0, 0, 0, 0, 0)
++	return TSCValue(t)
++}
++
++// ReadCounterTicks returns the virtual counter in the mach_absolute_time domain.
+ func ReadCounterTicks() uint64 {
+ 	return uint64(Rdtsc())
+ }
+diff -ruN a/pkg/sentry/time/tsc_notdarwin_arm64.s b/pkg/sentry/time/tsc_notdarwin_arm64.s
+--- a/pkg/sentry/time/tsc_notdarwin_arm64.s	1970-01-01 08:00:00.000000000 +0800
++++ b/pkg/sentry/time/tsc_notdarwin_arm64.s	2026-12-04 19:42:29.551983020 +0800
+@@ -0,0 +1,10 @@
++//go:build arm64 && !darwin
++
++#include "textflag.h"
++
++TEXT ·Rdtsc(SB),NOSPLIT,$0-8
++	// Get the virtual counter.
++	ISB	$15
++	WORD	$0xd53be040     //MRS	CNTVCT_EL0, R0
++	MOVD	R0, ret+0(FP)
++	RET

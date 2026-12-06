@@ -1,0 +1,996 @@
+diff -ruN a/pkg/gvx/config.go b/pkg/gvx/config.go
+--- a/pkg/gvx/config.go	2026-12-04 14:17:37.116619728 +0800
++++ b/pkg/gvx/config.go	2026-12-05 13:03:08.150607801 +0800
+@@ -849,11 +849,15 @@
+ 		if !c.AutoPublishPorts {
+ 			return fmt.Errorf("%w: AutoPublishAddr requires AutoPublishPorts", ErrInvalidConfig)
+ 		}
+-		addr, err := parseBareIPAddr(c.AutoPublishAddr)
+-		if err != nil {
+-			return fmt.Errorf("%w: invalid AutoPublishAddr %q: %w", ErrInvalidConfig, c.AutoPublishAddr, err)
++		if strings.EqualFold(strings.TrimSpace(c.AutoPublishAddr), netbackend.AutoBindIP) {
++			c.AutoPublishAddr = netbackend.AutoBindIP
++		} else {
++			addr, err := parseBareIPAddr(c.AutoPublishAddr)
++			if err != nil {
++				return fmt.Errorf("%w: invalid AutoPublishAddr %q: %w", ErrInvalidConfig, c.AutoPublishAddr, err)
++			}
++			c.AutoPublishAddr = addr.String()
+ 		}
+-		c.AutoPublishAddr = addr.String()
+ 	}
+ 	if c.DynamicPorts && c.NetworkMode != NetModeNAT {
+ 		return fmt.Errorf("%w: dynamic port publishing needs network mode %q, got %q", ErrInvalidConfig, NetModeNAT, c.NetworkMode)
+diff -ruN a/pkg/gvx/sandbox.go b/pkg/gvx/sandbox.go
+--- a/pkg/gvx/sandbox.go	2026-12-04 14:17:37.136159598 +0800
++++ b/pkg/gvx/sandbox.go	2026-12-05 13:03:08.165605472 +0800
+@@ -490,8 +490,14 @@
+ 				allowedBindAddrs = append(allowedBindAddrs, ip)
+ 			}
+ 		}
+-		if s.cfg.AutoPublishPorts && s.cfg.AutoPublishAddr != "" && !slices.Contains(allowedBindAddrs, s.cfg.AutoPublishAddr) {
+-			allowedBindAddrs = append(allowedBindAddrs, s.cfg.AutoPublishAddr)
++		if s.cfg.AutoPublishPorts && s.cfg.AutoPublishAddr != "" {
++			bindAddr := s.cfg.AutoPublishAddr
++			if bindAddr == netbackend.AutoBindIP {
++				bindAddr = "0.0.0.0"
++			}
++			if !slices.Contains(allowedBindAddrs, bindAddr) {
++				allowedBindAddrs = append(allowedBindAddrs, bindAddr)
++			}
+ 		}
+ 		if s.cfg.AutoPublishPorts || s.cfg.DynamicPorts || len(allowedBindAddrs) > 0 {
+ 			opts.AllowLoopbackBind = s.cfg.AutoPublishPorts || s.cfg.DynamicPorts
+diff -ruN a/pkg/netbackend/dynamic_forwarder.go b/pkg/netbackend/dynamic_forwarder.go
+--- a/pkg/netbackend/dynamic_forwarder.go	2026-12-04 14:17:37.166260421 +0800
++++ b/pkg/netbackend/dynamic_forwarder.go	2026-12-05 13:02:36.427024458 +0800
+@@ -31,6 +31,11 @@
+ const (
+ 	defaultDynamicMaxPorts     = 64
+ 	defaultDynamicPollInterval = 200 * time.Millisecond
++
++	// AutoBindIP selects the host bind IP per guest endpoint: guest loopback
++	// endpoints publish on host 127.0.0.1, while wildcard/eth0 endpoints
++	// publish on host 0.0.0.0.
++	AutoBindIP = "auto"
+ )
+ 
+ // DynamicForwardOptions configures automatic host publishing of guest TCP
+@@ -114,16 +119,130 @@
+ 		pf.dynFailed = make(map[dynPortKey]struct{})
+ 	}
+ 	startNow := pf.started && !alreadyRunning
++	s := pf.stack
+ 	if startNow {
+ 		pf.wg.Add(1)
+ 	}
+ 	pf.mu.Unlock()
+ 
++	if pf.started && s != nil {
++		pf.attachStackHook(s)
++	}
+ 	if startNow {
+ 		go pf.runDynamicLoop()
+ 	}
+ }
+ 
++func (pf *PortForwarder) attachStackHook(s *stack.Stack) {
++	if s == nil {
++		return
++	}
++	s.SetTransportRegisterHook(func(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id stack.TransportEndpointID, _ stack.TransportEndpoint) {
++		pf.onTransportEndpointRegistered(s, netProtos, protocol, id)
++	})
++}
++
++func (pf *PortForwarder) detachStackHook(s *stack.Stack) {
++	if s == nil {
++		return
++	}
++	s.SetTransportRegisterHook(nil)
++}
++
++func (pf *PortForwarder) onTransportEndpointRegistered(s *stack.Stack, netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id stack.TransportEndpointID) {
++	if id.LocalPort == 0 || !slices.Contains(netProtos, header.IPv4ProtocolNumber) {
++		return
++	}
++	var proto string
++	switch protocol {
++	case header.TCPProtocolNumber:
++		if id.RemotePort != 0 || id.RemoteAddress.Len() != 0 {
++			return
++		}
++		proto = "tcp"
++	case header.UDPProtocolNumber:
++		if !isPublishableUDPPeer(header.IPv4ProtocolNumber, id.RemoteAddress, id.RemotePort) {
++			return
++		}
++		proto = "udp"
++	default:
++		return
++	}
++	guestIP, ok := guestIPForListener(header.IPv4ProtocolNumber, id.LocalAddress)
++	if !ok {
++		return
++	}
++	pf.publishDynamicCandidateSync(s, dynCandidate{
++		key:     dynPortKey{proto: proto, port: id.LocalPort},
++		guestIP: guestIP,
++	})
++}
++
++func (pf *PortForwarder) isStaticOrManualPortLocked(key dynPortKey) bool {
++	if key.proto == "tcp" {
++		for _, b := range pf.tcpList {
++			if b.rule.GuestPort == key.port || b.rule.HostPort == key.port {
++				return true
++			}
++		}
++		for _, b := range pf.manualTCP {
++			if b.rule.GuestPort == key.port || b.rule.HostPort == key.port {
++				return true
++			}
++		}
++		return false
++	}
++	for _, b := range pf.udpList {
++		if b.rule.GuestPort == key.port || b.rule.HostPort == key.port {
++			return true
++		}
++	}
++	for _, b := range pf.manualUDP {
++		if b.rule.GuestPort == key.port || b.rule.HostPort == key.port {
++			return true
++		}
++	}
++	return false
++}
++
++func (pf *PortForwarder) publishDynamicCandidateSync(s *stack.Stack, cand dynCandidate) {
++	pf.dynMu.Lock()
++	defer pf.dynMu.Unlock()
++
++	pf.mu.Lock()
++	if pf.closed || pf.resumed != nil || pf.stack != s || !pf.dynEnabled {
++		pf.mu.Unlock()
++		return
++	}
++	opts := pf.dynOpts
++	if len(pf.dynTCP)+len(pf.dynUDP) >= opts.MaxPorts {
++		pf.mu.Unlock()
++		return
++	}
++	if pf.isStaticOrManualPortLocked(cand.key) {
++		pf.mu.Unlock()
++		return
++	}
++	if _, failed := pf.dynFailed[cand.key]; failed {
++		pf.mu.Unlock()
++		return
++	}
++	if cand.key.proto == "tcp" {
++		if _, ok := pf.dynTCP[cand.key]; ok {
++			pf.mu.Unlock()
++			return
++		}
++	} else {
++		if _, ok := pf.dynUDP[cand.key]; ok {
++			pf.mu.Unlock()
++			return
++		}
++	}
++	pf.mu.Unlock()
++
++	pf.bindDynamicCandidate(s, opts, cand)
++}
++
+ func (pf *PortForwarder) runDynamicLoop() {
+ 	defer pf.wg.Done()
+ 	pf.reconcileDynamicPorts()
+@@ -166,12 +285,13 @@
+ }
+ 
+ func (pf *PortForwarder) reconcileDynamicPorts() {
++	var remSessions []*udpForwardSession
+ 	pf.dynMu.Lock()
+-	defer pf.dynMu.Unlock()
+ 
+ 	pf.mu.Lock()
+ 	if pf.closed || pf.resumed != nil || pf.stack == nil || !pf.dynEnabled {
+ 		pf.mu.Unlock()
++		pf.dynMu.Unlock()
+ 		return
+ 	}
+ 	s := pf.stack
+@@ -220,6 +340,7 @@
+ 	pf.mu.Lock()
+ 	if pf.closed || pf.resumed != nil || pf.stack != s {
+ 		pf.mu.Unlock()
++		pf.dynMu.Unlock()
+ 		return
+ 	}
+ 	for k, b := range pf.dynTCP {
+@@ -270,6 +391,9 @@
+ 	}
+ 	pf.mu.Unlock()
+ 
++	// Close host listeners/sockets before binding replacements so host ports
++	// can be reused immediately, but defer closing guest UDP sessions until
++	// dynMu is released to preserve strict lock ordering (endpoint.mu -> dynMu).
+ 	for _, r := range remTCP {
+ 		_ = r.fwd.listener.Close()
+ 		if opts.OnPublish != nil {
+@@ -278,9 +402,7 @@
+ 	}
+ 	for _, r := range remUDP {
+ 		_ = r.fwd.packetConn.Close()
+-		for _, sess := range r.sessions {
+-			sess.close()
+-		}
++		remSessions = append(remSessions, r.sessions...)
+ 		if opts.OnPublish != nil {
+ 			opts.OnPublish(r.fwd.rule, false)
+ 		}
+@@ -289,13 +411,28 @@
+ 	for _, cand := range toAdd {
+ 		pf.bindDynamicCandidate(s, opts, cand)
+ 	}
++	pf.dynMu.Unlock()
++
++	for _, sess := range remSessions {
++		sess.close()
++	}
+ }
+ 
+-func (pf *PortForwarder) bindDynamicCandidate(s *stack.Stack, opts DynamicForwardOptions, cand dynCandidate) {
+-	bindIP := opts.BindIP
+-	if bindIP == "" {
+-		bindIP = "127.0.0.1"
++func resolveDynamicHostBindIP(optsBindIP, guestIP string) string {
++	if optsBindIP == AutoBindIP {
++		if guestIP == "127.0.0.1" {
++			return "127.0.0.1"
++		}
++		return "0.0.0.0"
++	}
++	if optsBindIP == "" {
++		return "127.0.0.1"
+ 	}
++	return optsBindIP
++}
++
++func (pf *PortForwarder) bindDynamicCandidate(s *stack.Stack, opts DynamicForwardOptions, cand dynCandidate) {
++	bindIP := resolveDynamicHostBindIP(opts.BindIP, cand.guestIP)
+ 	tcpNet, udpNet := "tcp4", "udp4"
+ 	if addr, err := netip.ParseAddr(bindIP); err == nil && addr.Unmap().Is6() {
+ 		tcpNet, udpNet = "tcp6", "udp6"
+@@ -415,9 +552,9 @@
+ 		(a[3]&m[3]) == (d[3]&m[3])
+ }
+ 
+-// discoverGuestPublishedPorts collects TCP listening endpoints and IPv4
+-// iptables NAT DNAT rules in s that target wildcard, eth0 (10.0.2.15), or
+-// loopback (127.0.0.1) addresses.
++// discoverGuestPublishedPorts collects TCP listening endpoints, publishable
++// bound UDP endpoints, and IPv4 iptables NAT DNAT rules in s that target
++// wildcard, eth0 (10.0.2.15), or loopback (127.0.0.1) addresses.
+ func discoverGuestPublishedPorts(s *stack.Stack) map[dynPortKey]string {
+ 	out := make(map[dynPortKey]string)
+ 	if s == nil {
+@@ -438,6 +575,23 @@
+ 		}
+ 	}
+ 
++	for _, ep := range s.BoundUDPEndpoints() {
++		if ep.LocalPort == 0 {
++			continue
++		}
++		if !isPublishableUDPPeer(ep.NetProto, ep.RemoteAddr, ep.RemotePort) {
++			continue
++		}
++		guestIP, ok := guestIPForListener(ep.NetProto, ep.LocalAddr)
++		if !ok {
++			continue
++		}
++		key := dynPortKey{proto: "udp", port: ep.LocalPort}
++		if prev, exists := out[key]; !exists || (prev == "127.0.0.1" && guestIP == DefaultGuestIPv4) {
++			out[key] = guestIP
++		}
++	}
++
+ 	if it := s.IPTables(); it != nil {
+ 		natTable := it.GetTable(stack.NATID, false)
+ 		for _, rule := range natTable.Rules {
+@@ -480,6 +634,21 @@
+ 	return out
+ }
+ 
++// isPublishableUDPPeer reports whether a guest UDP endpoint with the given
++// remote peer should be auto-published. Unconnected bound UDP sockets and
++// sockets connected to a guest-local peer (127.0.0.1 or 10.0.2.15, such as
++// SoapyRemote server stream endpoints connected back to a forwarded peer) are
++// eligible; outbound UDP clients talking to external/gateway/DNS peers are not.
++func isPublishableUDPPeer(netProto tcpip.NetworkProtocolNumber, remoteAddr tcpip.Address, remotePort uint16) bool {
++	if netProto != header.IPv4ProtocolNumber {
++		return false
++	}
++	if remotePort == 0 && remoteAddr.Len() == 0 {
++		return true
++	}
++	return remoteAddr == guestLoopbackIPv4 || remoteAddr == defaultGuestIPv4Addr
++}
++
+ // guestIPForListener maps IPv4 listening endpoints (including the IPv4 entry
+ // registered by dual-stack [::] sockets) to a dialable guest IPv4 address.
+ // IPv6-only listeners are skipped because PortForwarder dials guest IPv4 only.
+diff -ruN a/pkg/netbackend/dynamic_forwarder_test.go b/pkg/netbackend/dynamic_forwarder_test.go
+--- a/pkg/netbackend/dynamic_forwarder_test.go	2026-12-04 14:17:37.166419007 +0800
++++ b/pkg/netbackend/dynamic_forwarder_test.go	2026-12-05 13:05:08.552445880 +0800
+@@ -16,6 +16,7 @@
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"net"
+ 	"slices"
+ 	"strconv"
+@@ -658,3 +659,297 @@
+ 		t.Fatalf("removed = %+v, want HostIP=0.0.0.0 HostPort=%d", gotRemoved, freePort)
+ 	}
+ }
++
++func newDynTestStack(t *testing.T) *stack.Stack {
++	t.Helper()
++	s := stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
++	})
++	t.Cleanup(s.Close)
++	if err := s.CreateNIC(LoopbackNICID, loopback.New()); err != nil {
++		t.Fatalf("CreateNIC(lo): %s", err)
++	}
++	if err := s.AddProtocolAddress(LoopbackNICID, tcpip.ProtocolAddress{
++		Protocol:          ipv4.ProtocolNumber,
++		AddressWithPrefix: tcpip.AddressWithPrefix{Address: guestLoopbackIPv4, PrefixLen: 8},
++	}, stack.AddressProperties{}); err != nil {
++		t.Fatalf("AddProtocolAddress(lo): %s", err)
++	}
++	if err := s.CreateNIC(Eth0NICID, loopback.New()); err != nil {
++		t.Fatalf("CreateNIC(eth0): %s", err)
++	}
++	if err := s.AddProtocolAddress(Eth0NICID, tcpip.ProtocolAddress{
++		Protocol:          ipv4.ProtocolNumber,
++		AddressWithPrefix: tcpip.AddressWithPrefix{Address: defaultGuestIPv4Addr, PrefixLen: 24},
++	}, stack.AddressProperties{}); err != nil {
++		t.Fatalf("AddProtocolAddress(eth0): %s", err)
++	}
++	loSubnet, err := tcpip.NewSubnet(tcpip.AddrFrom4([4]byte{127, 0, 0, 0}), tcpip.MaskFromBytes([]byte{255, 0, 0, 0}))
++	if err != nil {
++		t.Fatalf("NewSubnet(lo): %v", err)
++	}
++	s.SetRouteTable([]tcpip.Route{
++		{Destination: loSubnet, NIC: LoopbackNICID},
++		{Destination: header.IPv4EmptySubnet, NIC: Eth0NICID},
++	})
++	return s
++}
++
++func TestDynamicForwarderSyncPublishTCPAndUDP(t *testing.T) {
++	s := newDynTestStack(t)
++	pf := NewPortForwarder(tuning.Values{})
++	// Use an hour-long poll interval so only the synchronous endpoint
++	// registration hook can publish ports before the immediate client dial.
++	pf.EnableDynamicLoopback(DynamicForwardOptions{
++		PollInterval: time.Hour,
++	})
++	pf.Start(s)
++	defer func() { _ = pf.Close() }()
++
++	// 1. Immediate TCP listen -> host dial with zero polling delay.
++	tcpPort := reserveFreeLoopbackPort(t, "tcp")
++	guestLn, err := gonet.ListenTCP(s, tcpip.FullAddress{NIC: LoopbackNICID, Addr: guestLoopbackIPv4, Port: tcpPort}, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("ListenTCP: %v", err)
++	}
++	defer func() { _ = guestLn.Close() }()
++	tcpEchoServer(t, guestLn)
++
++	tc, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(tcpPort))), time.Second)
++	if err != nil {
++		t.Fatalf("immediate Dial TCP 127.0.0.1:%d: %v", tcpPort, err)
++	}
++	roundTripTCP(t, tc, []byte("sync-tcp-zero-race"))
++	_ = tc.Close()
++
++	// 2. Immediate unconnected UDP bind -> host datagram round-trip.
++	udpPort := reserveFreeLoopbackPort(t, "udp")
++	guestUDP, err := gonet.DialUDP(s, &tcpip.FullAddress{NIC: LoopbackNICID, Addr: guestLoopbackIPv4, Port: udpPort}, nil, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("guest UDP bind: %v", err)
++	}
++	defer func() { _ = guestUDP.Close() }()
++	go func() {
++		buf := make([]byte, 2048)
++		for {
++			n, addr, rerr := guestUDP.ReadFrom(buf)
++			if rerr != nil {
++				return
++			}
++			_, _ = guestUDP.WriteTo(buf[:n], addr)
++		}
++	}()
++
++	hc, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(udpPort)})
++	if err != nil {
++		t.Fatalf("DialUDP 127.0.0.1:%d: %v", udpPort, err)
++	}
++	defer func() { _ = hc.Close() }()
++	_ = hc.SetDeadline(time.Now().Add(2 * time.Second))
++	if _, err := hc.Write([]byte("sync-udp-zero-race")); err != nil {
++		t.Fatalf("Write UDP: %v", err)
++	}
++	reply := make([]byte, 64)
++	n, err := hc.Read(reply)
++	if err != nil {
++		t.Fatalf("Read UDP reply: %v", err)
++	}
++	if string(reply[:n]) != "sync-udp-zero-race" {
++		t.Fatalf("UDP reply = %q, want %q", string(reply[:n]), "sync-udp-zero-race")
++	}
++}
++
++func TestDynamicForwarderConnectedUDPSoapyRemoteFlow(t *testing.T) {
++	for _, tc := range []struct {
++		name         string
++		nic          tcpip.NICID
++		guestAddr    tcpip.Address
++		wantHostIP   string
++		clientDialIP string
++	}{
++		{
++			name:         "loopback_127_0_0_1",
++			nic:          LoopbackNICID,
++			guestAddr:    guestLoopbackIPv4,
++			wantHostIP:   "127.0.0.1",
++			clientDialIP: "127.0.0.1",
++		},
++		{
++			name:         "eth0_10_0_2_15_auto_bind",
++			nic:          Eth0NICID,
++			guestAddr:    defaultGuestIPv4Addr,
++			wantHostIP:   "0.0.0.0",
++			clientDialIP: "127.0.0.1",
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := newDynTestStack(t)
++			pf := NewPortForwarder(tuning.Values{})
++			pf.EnableDynamicLoopback(DynamicForwardOptions{
++				BindIP:       AutoBindIP,
++				PollInterval: time.Hour,
++			})
++			pf.Start(s)
++			defer func() { _ = pf.Close() }()
++
++			// Host client binds a UDP socket first (like SoapyRemote clientBindingPort).
++			hostClient, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
++			if err != nil {
++				t.Fatalf("host ListenUDP: %v", err)
++			}
++			clientPort := uint16(hostClient.LocalAddr().(*net.UDPAddr).Port)
++
++			// Guest server binds a local port and immediately connects back to
++			// (guestAddr, clientPort), mirroring SoapySDRServer ClientHandler.cpp.
++			serverPort := reserveFreeLoopbackPort(t, "udp")
++			for serverPort == clientPort {
++				serverPort = reserveFreeLoopbackPort(t, "udp")
++			}
++			guestServer, err := gonet.DialUDP(
++				s,
++				&tcpip.FullAddress{NIC: tc.nic, Addr: tc.guestAddr, Port: serverPort},
++				&tcpip.FullAddress{NIC: tc.nic, Addr: tc.guestAddr, Port: clientPort},
++				ipv4.ProtocolNumber,
++			)
++			if err != nil {
++				_ = hostClient.Close()
++				t.Fatalf("guest connected DialUDP: %v", err)
++			}
++			defer func() { _ = guestServer.Close() }()
++
++			// Re-dial host client as a connected UDP socket (identical to SoapyRemote).
++			_ = hostClient.Close()
++			connClient, err := net.DialUDP(
++				"udp4",
++				&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(clientPort)},
++				&net.UDPAddr{IP: net.ParseIP(tc.clientDialIP), Port: int(serverPort)},
++			)
++			if err != nil {
++				t.Fatalf("host connected DialUDP: %v", err)
++			}
++			defer func() { _ = connClient.Close() }()
++
++			// Verify published HostIP follows AutoBindIP scope.
++			rules := pf.BoundRules()
++			foundServer := false
++			for _, r := range rules {
++				if r.Proto == "udp" && r.GuestPort == serverPort {
++					foundServer = true
++					if r.HostIP != tc.wantHostIP {
++						t.Fatalf("server UDP rule HostIP = %q, want %q", r.HostIP, tc.wantHostIP)
++					}
++				}
++			}
++			if !foundServer {
++				t.Fatalf("BoundRules() = %+v, missing server UDP port %d", rules, serverPort)
++			}
++
++			// Server receives ACK from connected 4-tuple and streams 3 IQ packets back.
++			srvErr := make(chan error, 1)
++			go func() {
++				buf := make([]byte, 128)
++				_ = guestServer.SetReadDeadline(time.Now().Add(2 * time.Second))
++				n, rerr := guestServer.Read(buf)
++				if rerr != nil {
++					srvErr <- fmt.Errorf("guest Read ACK: %w", rerr)
++					return
++				}
++				if string(buf[:n]) != "ACK-INIT" {
++					srvErr <- fmt.Errorf("guest ACK = %q, want ACK-INIT", string(buf[:n]))
++					return
++				}
++				for i := range 3 {
++					if _, werr := guestServer.Write([]byte(fmt.Sprintf("IQ-PKT-%d", i))); werr != nil {
++						srvErr <- fmt.Errorf("guest Write IQ %d: %w", i, werr)
++						return
++					}
++				}
++				srvErr <- nil
++			}()
++
++			// Client immediately sends ACK and expects all 3 IQ packets.
++			_ = connClient.SetDeadline(time.Now().Add(2 * time.Second))
++			if _, err := connClient.Write([]byte("ACK-INIT")); err != nil {
++				t.Fatalf("client Write ACK: %v", err)
++			}
++			for i := range 3 {
++				buf := make([]byte, 64)
++				n, err := connClient.Read(buf)
++				if err != nil {
++					t.Fatalf("client Read IQ %d: %v", i, err)
++				}
++				want := fmt.Sprintf("IQ-PKT-%d", i)
++				if string(buf[:n]) != want {
++					t.Fatalf("client IQ %d = %q, want %q", i, string(buf[:n]), want)
++				}
++			}
++			if err := <-srvErr; err != nil {
++				t.Fatal(err)
++			}
++
++			// A reconcile pass while the stream is active must keep serverPort
++			// published and must NOT publish PortForwarder's internal clientPort.
++			pf.reconcileDynamicPorts()
++			foundServer = false
++			for _, r := range pf.BoundRules() {
++				if r.Proto == "udp" && r.GuestPort == serverPort {
++					foundServer = true
++				}
++				if r.Proto == "udp" && r.GuestPort == clientPort {
++					t.Fatalf("internal relay clientPort %d was mistakenly auto-published: %+v", clientPort, pf.BoundRules())
++				}
++			}
++			if !foundServer {
++				t.Fatalf("server UDP port %d disappeared after reconcile", serverPort)
++			}
++
++			// Closing guest server unpublishes it on the next reconcile.
++			_ = guestServer.Close()
++			pf.reconcileDynamicPorts()
++			if len(pf.BoundRules()) != 0 {
++				t.Fatalf("BoundRules after close = %+v, want empty", pf.BoundRules())
++			}
++		})
++	}
++}
++
++func TestDynamicForwarderOutboundUDPNotPublished(t *testing.T) {
++	s := newDynTestStack(t)
++	pf := NewPortForwarder(tuning.Values{})
++	pf.EnableDynamicLoopback(DynamicForwardOptions{
++		BindIP:       AutoBindIP,
++		PollInterval: time.Hour,
++	})
++	pf.Start(s)
++	defer func() { _ = pf.Close() }()
++
++	// Simulate an outbound guest UDP DNS socket connected to 10.0.2.3:53.
++	dnsClient, err := gonet.DialUDP(
++		s,
++		nil,
++		&tcpip.FullAddress{NIC: Eth0NICID, Addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 3}), Port: 53},
++		ipv4.ProtocolNumber,
++	)
++	if err != nil {
++		t.Fatalf("guest DNS DialUDP: %v", err)
++	}
++	defer func() { _ = dnsClient.Close() }()
++
++	// Simulate an outbound guest UDP socket connected to host gateway 10.0.2.2:9999.
++	gwClient, err := gonet.DialUDP(
++		s,
++		nil,
++		&tcpip.FullAddress{NIC: Eth0NICID, Addr: hostGatewayAddr, Port: 9999},
++		ipv4.ProtocolNumber,
++	)
++	if err != nil {
++		t.Fatalf("guest gateway DialUDP: %v", err)
++	}
++	defer func() { _ = gwClient.Close() }()
++
++	pf.reconcileDynamicPorts()
++	if rules := pf.BoundRules(); len(rules) != 0 {
++		t.Fatalf("outbound UDP sockets should not be published, got %+v", rules)
++	}
++}
+diff -ruN a/pkg/netbackend/port_forwarder.go b/pkg/netbackend/port_forwarder.go
+--- a/pkg/netbackend/port_forwarder.go	2026-12-04 14:17:37.170159772 +0800
++++ b/pkg/netbackend/port_forwarder.go	2026-12-05 13:03:50.005875407 +0800
+@@ -488,6 +488,7 @@
+ 	client netip.AddrPort
+ 	guest  *gonet.UDPConn
+ 	ep     tcpip.Endpoint
++	unmark func()
+ 	ctx    context.Context
+ 	clock  *activityClock
+ 	rx     BandwidthFlow
+@@ -496,6 +497,9 @@
+ func (s *udpForwardSession) close() {
+ 	s.clock.stop()
+ 	_ = s.guest.Close()
++	if s.unmark != nil {
++		s.unmark()
++	}
+ }
+ 
+ // PortForwarder binds host TCP listeners and UDP packet sockets prior to
+@@ -859,6 +863,7 @@
+ 		go pf.serveUDP(b)
+ 	}
+ 	if pf.dynEnabled {
++		pf.attachStackHook(s)
+ 		pf.wg.Add(1)
+ 		go pf.runDynamicLoop()
+ 	}
+@@ -898,13 +903,21 @@
+ 			go pf.serveUDP(b)
+ 		}
+ 		if pf.dynEnabled {
++			pf.attachStackHook(s)
+ 			pf.wg.Add(1)
+ 			go pf.runDynamicLoop()
+ 		}
+ 		pf.mu.Unlock()
+ 		return nil
+ 	}
++	prevStack := pf.stack
+ 	pf.stack = s
++	if prevStack != nil && prevStack != s {
++		pf.detachStackHook(prevStack)
++	}
++	if pf.dynEnabled {
++		pf.attachStackHook(s)
++	}
+ 	clear(pf.dynFailed)
+ 	var stale []*udpForwardSession
+ 	for _, b := range pf.udpList {
+@@ -1365,34 +1378,45 @@
+ 	if !allowed {
+ 		return nil
+ 	}
+-	var ep tcpip.Endpoint
+-	var guest *gonet.UDPConn
+-	if pf.bandwidth == nil {
+-		var err error
+-		guest, err = gonet.DialUDP(s, nil, &target, ipv4.ProtocolNumber)
+-		if err != nil {
+-			untrack()
+-			pf.log.Debug("netbackend: open guest UDP endpoint", "client", client, "error", err)
+-			return nil
+-		}
+-	} else {
+-		var wq waiter.Queue
+-		var err tcpip.Error
+-		ep, err = s.NewEndpoint(header.UDPProtocolNumber, ipv4.ProtocolNumber, &wq)
+-		if err != nil {
+-			untrack()
+-			pf.log.Debug("netbackend: open guest UDP endpoint", "client", client, "error", err.String())
+-			return nil
+-		}
+-		if err := ep.Connect(target); err != nil {
+-			ep.Close()
+-			untrack()
+-			pf.log.Debug("netbackend: connect guest UDP endpoint", "client", client, "error", err.String())
+-			return nil
++	var wq waiter.Queue
++	ep, tcpErr := s.NewEndpoint(header.UDPProtocolNumber, ipv4.ProtocolNumber, &wq)
++	if tcpErr != nil {
++		untrack()
++		pf.log.Debug("netbackend: open guest UDP endpoint", "client", client, "error", tcpErr.String())
++		return nil
++	}
++	var unmark func()
++	if te, ok := ep.(stack.TransportEndpoint); ok {
++		s.MarkInternalTransportEndpoint(te)
++		unmark = func() { s.UnmarkInternalTransportEndpoint(te) }
++	}
++	// Widen the guest-side UDP receive queue so high-rate SDR IQ bursts from
++	// the guest do not drop packets before runUDPSession drains them.
++	ep.SocketOptions().SetReceiveBufferSize(4*1024*1024, false)
++	// If a connected guest UDP server (such as SoapyRemote) expects packets
++	// specifically from (target.Addr, client.Port()), mirror the host client's
++	// source port inside the guest stack so 4-tuple peer matching succeeds and
++	// server replies route directly back to this session. Unconnected guest UDP
++	// servers keep ephemeral source ports.
++	if client.Port() != 0 && s.HasConnectedUDPEndpoint(header.IPv4ProtocolNumber, target.Addr, target.Port, target.Addr, client.Port()) {
++		localAddr := tcpip.FullAddress{
++			NIC:  target.NIC,
++			Addr: target.Addr,
++			Port: client.Port(),
++		}
++		_ = ep.Bind(localAddr)
++	}
++	if err := ep.Connect(target); err != nil {
++		ep.Close()
++		if unmark != nil {
++			unmark()
+ 		}
+-		guest = gonet.NewUDPConn(&wq, ep)
++		untrack()
++		pf.log.Debug("netbackend: connect guest UDP endpoint", "client", client, "error", err.String())
++		return nil
+ 	}
+-	sess := &udpForwardSession{client: client, guest: guest, ep: ep, ctx: flowCtx, clock: newActivityClock()}
++	guest := gonet.NewUDPConn(&wq, ep)
++	sess := &udpForwardSession{client: client, guest: guest, ep: ep, unmark: unmark, ctx: flowCtx, clock: newActivityClock()}
+ 
+ 	// Only this rule's serveUDP goroutine inserts sessions, so the earlier
+ 	// lookup cannot race with another insert for the same key.
+@@ -1400,7 +1424,7 @@
+ 	if pf.closed || b.closed || pf.stack != s || b.rule != r || flowCtx.Err() != nil {
+ 		pf.mu.Unlock()
+ 		untrack()
+-		_ = guest.Close()
++		sess.close()
+ 		return nil
+ 	}
+ 	b.sessions[client] = sess
+@@ -1500,6 +1524,9 @@
+ 		return nil
+ 	}
+ 	pf.closed = true
++	if pf.stack != nil {
++		pf.detachStackHook(pf.stack)
++	}
+ 	pf.cancel()
+ 	var errs []error
+ 	for _, b := range pf.tcpList {
+diff -ruN a/pkg/rungvx/run_flags.go b/pkg/rungvx/run_flags.go
+--- a/pkg/rungvx/run_flags.go	2026-12-04 14:17:37.210909474 +0800
++++ b/pkg/rungvx/run_flags.go	2026-12-05 13:03:08.186602211 +0800
+@@ -219,8 +219,8 @@
+ 	fs.StringVar(&f.wgConfigAlias, "wg-config", "", "Alias for -wg-conf")
+ 	f.hostDNS = addHostDNSFlag(fs)
+ 	fs.BoolVar(&f.publishAll, "P", false, "Publish every port that the image exposes to a free port of 127.0.0.1")
+-	fs.BoolVar(&f.autoPublish, "auto-publish", false, "Automatically publish guest TCP listeners and iptables NAT DNAT ports on host 127.0.0.1 (or --auto-publish-addr)")
+-	fs.StringVar(&f.autoPublishAddr, "auto-publish-addr", "", "Host IP literal for --auto-publish (defaults to 127.0.0.1; e.g. 0.0.0.0 or a LAN IP)")
++	fs.BoolVar(&f.autoPublish, "auto-publish", false, "Automatically publish guest TCP listeners, bound UDP endpoints, and iptables NAT DNAT ports on host 127.0.0.1 (or --auto-publish-addr)")
++	fs.StringVar(&f.autoPublishAddr, "auto-publish-addr", "", "Host IP literal for --auto-publish (defaults to 127.0.0.1; e.g. 0.0.0.0, a LAN IP, or 'auto' to mirror guest bind scope)")
+ 	fs.BoolVar(&f.dynamicPorts, "dynamic-ports", false, "Allow runtime loopback port publishing via `rungvx port add` under host lockdown")
+ 	fs.Var(&f.dynamicPortAddrs, "dynamic-ports-addr", "Repeatable host IP literal allowed for runtime `rungvx port add` under host lockdown (e.g. 0.0.0.0 or a LAN IP)")
+ 	registerAlias([]string{"p", "publish"}, func(n string) {
+diff -ruN a/pkg/tcpip/stack/listening_ports_xplat.go b/pkg/tcpip/stack/listening_ports_xplat.go
+--- a/pkg/tcpip/stack/listening_ports_xplat.go	2026-12-04 14:17:37.699123398 +0800
++++ b/pkg/tcpip/stack/listening_ports_xplat.go	2026-12-05 13:03:49.986885275 +0800
+@@ -27,6 +27,84 @@
+ 	LocalPort  uint16
+ }
+ 
++// BoundUDPEndpoint identifies a non-internal UDP endpoint registered in a Stack,
++// including optional connected peer information.
++type BoundUDPEndpoint struct {
++	NetProto   tcpip.NetworkProtocolNumber
++	LocalAddr  tcpip.Address
++	LocalPort  uint16
++	RemoteAddr tcpip.Address
++	RemotePort uint16
++}
++
++// SetTransportRegisterHook installs (or clears when fn is nil) a synchronous
++// callback invoked immediately after a non-internal transport endpoint is
++// registered in the stack demuxer.
++func (s *Stack) SetTransportRegisterHook(fn func(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint)) {
++	if s == nil {
++		return
++	}
++	if fn == nil {
++		s.transportRegisterHook.Store(nil)
++		return
++	}
++	s.transportRegisterHook.Store(&fn)
++}
++
++// MarkInternalTransportEndpoint marks ep as host-internal (for example, a
++// PortForwarder guest relay socket) so auto-publish discovery and registration
++// hooks ignore it.
++func (s *Stack) MarkInternalTransportEndpoint(ep TransportEndpoint) {
++	if s == nil || ep == nil {
++		return
++	}
++	s.internalTransportMu.Lock()
++	if s.internalTransportEPs == nil {
++		s.internalTransportEPs = make(map[TransportEndpoint]struct{})
++	}
++	s.internalTransportEPs[ep] = struct{}{}
++	s.internalTransportMu.Unlock()
++}
++
++// UnmarkInternalTransportEndpoint removes ep from the internal endpoint set.
++func (s *Stack) UnmarkInternalTransportEndpoint(ep TransportEndpoint) {
++	if s == nil || ep == nil {
++		return
++	}
++	s.internalTransportMu.Lock()
++	delete(s.internalTransportEPs, ep)
++	s.internalTransportMu.Unlock()
++}
++
++// IsInternalTransportEndpoint reports whether ep is marked as host-internal.
++func (s *Stack) IsInternalTransportEndpoint(ep TransportEndpoint) bool {
++	if s == nil || ep == nil {
++		return false
++	}
++	s.internalTransportMu.RLock()
++	_, ok := s.internalTransportEPs[ep]
++	s.internalTransportMu.RUnlock()
++	return ok
++}
++
++func (s *Stack) hasNonInternalEndpoint(epsByNIC *endpointsByNIC) bool {
++	if epsByNIC == nil {
++		return false
++	}
++	s.internalTransportMu.RLock()
++	hasInternals := len(s.internalTransportEPs) > 0
++	s.internalTransportMu.RUnlock()
++	if !hasInternals {
++		return true
++	}
++	for _, ep := range epsByNIC.transportEndpoints() {
++		if !s.IsInternalTransportEndpoint(ep) {
++			return true
++		}
++	}
++	return false
++}
++
+ // ListeningEndpoints returns every registered TCP listening endpoint in s.
+ // Listening TCP endpoints register with no remote address or remote port.
+ // Dual-stack wildcard listeners yield one entry per network protocol (IPv4 and
+@@ -42,8 +120,8 @@
+ 			continue
+ 		}
+ 		eps.mu.RLock()
+-		for id := range eps.endpoints {
+-			if id.LocalPort != 0 && id.RemotePort == 0 && id.RemoteAddress.Len() == 0 {
++		for id, epsByNIC := range eps.endpoints {
++			if id.LocalPort != 0 && id.RemotePort == 0 && id.RemoteAddress.Len() == 0 && s.hasNonInternalEndpoint(epsByNIC) {
+ 				out = append(out, BoundEndpoint{
+ 					NetProto:   netProto,
+ 					TransProto: header.TCPProtocolNumber,
+@@ -57,6 +135,35 @@
+ 	return out
+ }
+ 
++// BoundUDPEndpoints returns every non-internal registered UDP endpoint in s
++// that has a non-zero local port. The returned slice order is unspecified.
++func (s *Stack) BoundUDPEndpoints() []BoundUDPEndpoint {
++	if s == nil || s.demux == nil {
++		return nil
++	}
++	var out []BoundUDPEndpoint
++	for _, netProto := range []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber, header.IPv6ProtocolNumber} {
++		eps, ok := s.demux.protocol[protocolIDs{network: netProto, transport: header.UDPProtocolNumber}]
++		if !ok {
++			continue
++		}
++		eps.mu.RLock()
++		for id, epsByNIC := range eps.endpoints {
++			if id.LocalPort != 0 && s.hasNonInternalEndpoint(epsByNIC) {
++				out = append(out, BoundUDPEndpoint{
++					NetProto:   netProto,
++					LocalAddr:  id.LocalAddress,
++					LocalPort:  id.LocalPort,
++					RemoteAddr: id.RemoteAddress,
++					RemotePort: id.RemotePort,
++				})
++			}
++		}
++		eps.mu.RUnlock()
++	}
++	return out
++}
++
+ // HasBoundEndpoint reports whether s has a registered endpoint for netProto,
+ // transProto, localAddr, and localPort with no remote peer.
+ func (s *Stack) HasBoundEndpoint(netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, localAddr tcpip.Address, localPort uint16) bool {
+@@ -77,6 +184,38 @@
+ 	return found
+ }
+ 
++// HasConnectedUDPEndpoint reports whether s has a non-internal connected UDP
++// endpoint matching localAddr:localPort (or wildcard local address) connected
++// to remoteAddr:remotePort.
++func (s *Stack) HasConnectedUDPEndpoint(netProto tcpip.NetworkProtocolNumber, localAddr tcpip.Address, localPort uint16, remoteAddr tcpip.Address, remotePort uint16) bool {
++	if s == nil || s.demux == nil || localPort == 0 || remotePort == 0 {
++		return false
++	}
++	eps, ok := s.demux.protocol[protocolIDs{network: netProto, transport: header.UDPProtocolNumber}]
++	if !ok {
++		return false
++	}
++	exactID := TransportEndpointID{
++		LocalPort:     localPort,
++		LocalAddress:  localAddr,
++		RemotePort:    remotePort,
++		RemoteAddress: remoteAddr,
++	}
++	wildID := TransportEndpointID{
++		LocalPort:     localPort,
++		RemotePort:    remotePort,
++		RemoteAddress: remoteAddr,
++	}
++	eps.mu.RLock()
++	epsByNIC, found := eps.endpoints[exactID]
++	if !found && localAddr.Len() != 0 {
++		epsByNIC, found = eps.endpoints[wildID]
++	}
++	okMatch := found && s.hasNonInternalEndpoint(epsByNIC)
++	eps.mu.RUnlock()
++	return okMatch
++}
++
+ // IsDNATTarget reports that DNATTarget (and any wrapper type embedding it,
+ // such as netfilter's dnatTarget) is an iptables DNAT rule target.
+ func (*DNATTarget) IsDNATTarget() bool {
+diff -ruN a/pkg/tcpip/stack/stack.go b/pkg/tcpip/stack/stack.go
+--- a/pkg/tcpip/stack/stack.go	2026-12-04 14:17:37.704144989 +0800
++++ b/pkg/tcpip/stack/stack.go	2026-12-05 13:00:59.698288085 +0800
+@@ -237,6 +237,13 @@
+ 	extStateMu sync.Mutex `state:"nosave"`
+ 	// extState holds savable per-stack extension state.
+ 	extState *stackExtState
++
++	// transportRegisterHook is invoked synchronously after a non-internal
++	// transport endpoint registers with the demuxer.
++	transportRegisterHook atomic.Pointer[func(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint)] `state:"nosave"`
++	// internalTransportMu guards internalTransportEPs.
++	internalTransportMu  sync.RWMutex                   `state:"nosave"`
++	internalTransportEPs map[TransportEndpoint]struct{} `state:"nosave"`
+ }
+ 
+ // NetworkProtocolFactory instantiates a network protocol.
+@@ -2190,7 +2197,13 @@
+ // delivered to the given endpoint; specifying a nic is optional, but
+ // nic-specific IDs have precedence over global ones.
+ func (s *Stack) RegisterTransportEndpoint(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
+-	return s.demux.registerEndpoint(netProtos, protocol, id, ep, flags, bindToDevice)
++	err := s.demux.registerEndpoint(netProtos, protocol, id, ep, flags, bindToDevice)
++	if err == nil && !s.IsInternalTransportEndpoint(ep) {
++		if hook := s.transportRegisterHook.Load(); hook != nil && *hook != nil {
++			(*hook)(netProtos, protocol, id, ep)
++		}
++	}
++	return err
+ }
+ 
+ // CheckRegisterTransportEndpoint checks if an endpoint can be registered with

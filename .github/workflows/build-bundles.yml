@@ -1,0 +1,68 @@
+name: Build & Check Harogic WebSA Desktop
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check-go-and-c:
+    name: Test Go USB proxy, build websa-vm, and compile C USB bridge
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: usb-proxy/go.mod
+      - name: Run usb-proxy unit tests
+        working-directory: usb-proxy
+        run: go test -v -race -gcflags=all=-d=checkptr=0 ./...
+      - name: Cross-compile websa-vm and harogic-usb-proxy
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          from pkg_common import build_websa_vm, run
+          import os
+          for goos, goarch, ext in [
+              ("linux", "amd64", ""),
+              ("linux", "arm64", ""),
+              ("darwin", "arm64", ""),
+              ("windows", "amd64", ".exe"),
+              ("windows", "arm64", ".exe"),
+          ]:
+              out_dir = Path("out") / f"{goos}-{goarch}"
+              build_websa_vm(out_dir / f"websa-vm{ext}", goos=goos, goarch=goarch, rebuild=True)
+              env = os.environ.copy()
+              env.update({"CGO_ENABLED": "0", "GOOS": goos, "GOARCH": goarch})
+              run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(out_dir / f"harogic-usb-proxy{ext}"), "."], cwd=Path("usb-proxy"), env=env)
+          PY
+      - name: Compile Linux C entrypoint and guest libusb shim
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libusb-1.0-0-dev pkg-config
+          mkdir -p out/c-linux-amd64
+          gcc -O2 -Wall -Wextra -o out/c-linux-amd64/entrypoint entrypoint/entrypoint.c
+          gcc -O2 -Wall -Wextra -shared -fPIC -Wl,-soname,libusb-1.0.so.0 -o out/c-linux-amd64/libusb-1.0.so.0 usb-bridge/libusb_shim.c $(pkg-config --cflags libusb-1.0) -lpthread
+          gcc -O2 -Wall -Wextra -o out/c-linux-amd64/host_usb_proxy usb-bridge/host_usb_proxy.c $(pkg-config --cflags --libs libusb-1.0) -lpthread
+      - name: Syntax-check Python packaging scripts
+        run: python3 -m py_compile scripts/*.py
+
+  check-tauri-linux:
+    name: Check Rust Tauri desktop shell (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tauri GTK/WebKit2GTK build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo check & test desktop shell
+        working-directory: desktop/src-tauri
+        run: |
+          cargo check
+          cargo test

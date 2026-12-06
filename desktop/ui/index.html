@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Harogic WebSA</title>
+  <link rel="stylesheet" href="./splash.css" />
+</head>
+<body>
+  <div class="splash-shell" id="splash-shell">
+    <!-- Subtle ambient glows -->
+    <div class="ambient ambient-emerald" aria-hidden="true"></div>
+    <div class="ambient ambient-cyan" aria-hidden="true"></div>
+    <div class="top-sheen" aria-hidden="true"></div>
+
+    <!-- Draggable Title / Header -->
+    <header class="header" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <div class="brand-icon" data-tauri-drag-region>
+          <svg viewBox="0 0 64 64" width="38" height="38" aria-hidden="true">
+            <defs>
+              <linearGradient id="miniBg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#132033"/>
+                <stop offset="100%" stop-color="#070c14"/>
+              </linearGradient>
+              <linearGradient id="miniTrace" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0%" stop-color="#38bdf8"/>
+                <stop offset="50%" stop-color="#00ff6a"/>
+                <stop offset="100%" stop-color="#38bdf8"/>
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#miniBg)" stroke="rgba(134,239,172,0.32)" stroke-width="1.5"/>
+            <path d="M9 44 L17 42 L22 31 L27 42 L32 18 L37 42 L43 32 L48 43 L55 44"
+                  fill="none" stroke="url(#miniTrace)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+            <polygon points="32,12 36,18 32,24 28,18" fill="#09101a" stroke="#facc15" stroke-width="2"/>
+          </svg>
+        </div>
+        <div class="brand-text" data-tauri-drag-region>
+          <div class="brand-title-row" data-tauri-drag-region>
+            <span class="brand-name">HAROGIC</span>
+            <span class="brand-product">WebSA</span>
+            <span class="badge-chip" id="platform-badge">Apple Silicon · HVF</span>
+          </div>
+          <p class="brand-sub" id="brand-subtitle" data-tauri-drag-region>RF Spectrum Analyzer &amp; Real-Time SDR Engine</p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <div class="usb-pill scanning" id="usb-pill" title="USB Analyzer Status">
+          <span class="usb-dot"></span>
+          <span id="usb-label">Scanning USB…</span>
+        </div>
+        <button class="icon-close-btn" id="btn-close" type="button" title="Cancel & Quit" aria-label="Close">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M3.5 3.5 L12.5 12.5 M12.5 3.5 L3.5 12.5"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Hero Live RF Spectrum Canvas -->
+    <section class="spectrum-stage" data-tauri-drag-region>
+      <canvas id="rf-canvas" aria-hidden="true"></canvas>
+      <div class="stage-overlay-top" data-tauri-drag-region>
+        <span class="tele-tag" id="tele-mode">ZERO-COPY SHM · 32 MiB</span>
+        <span class="tele-tag tele-right" id="tele-endpoint">127.0.0.1:8080</span>
+      </div>
+      <div class="stage-overlay-bottom" data-tauri-drag-region>
+        <span class="scale-label">REF -20 dBm</span>
+        <span class="scale-label">RBW 10 kHz</span>
+        <span class="scale-label" id="tele-state">INITIALIZING</span>
+      </div>
+    </section>
+
+    <!-- Boot Stage Pipeline -->
+    <section class="boot-section">
+      <div class="stages-row" id="stages-row">
+        <div class="stage-pill active" data-stage="runtime">
+          <span class="stage-dot"></span>
+          <span class="stage-name" data-i18n="stage_runtime">Runtime</span>
+        </div>
+        <div class="stage-connector"></div>
+        <div class="stage-pill" data-stage="image">
+          <span class="stage-dot"></span>
+          <span class="stage-name" data-i18n="stage_image">OCI Cache</span>
+        </div>
+        <div class="stage-connector"></div>
+        <div class="stage-pill" data-stage="sandbox">
+          <span class="stage-dot"></span>
+          <span class="stage-name" data-i18n="stage_sandbox">Sandbox</span>
+        </div>
+        <div class="stage-connector"></div>
+        <div class="stage-pill" data-stage="ready">
+          <span class="stage-dot"></span>
+          <span class="stage-name" data-i18n="stage_ready">WebSA</span>
+        </div>
+      </div>
+
+      <div class="progress-meta">
+        <div class="status-text-wrap">
+          <div class="status-primary" id="status-primary">Initializing desktop runtime…</div>
+          <div class="status-detail" id="status-detail">Preparing hypervisor sandbox and zero-copy USB bridge</div>
+        </div>
+        <div class="progress-stats">
+          <span class="progress-pct" id="progress-pct">5%</span>
+          <span class="progress-elapsed" id="progress-elapsed">0.0s</span>
+        </div>
+      </div>
+
+      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="5">
+        <div class="progress-fill" id="progress-fill" style="width: 5%">
+          <div class="progress-shimmer"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Footer Bar -->
+    <footer class="footer">
+      <div class="footer-left">
+        <span class="footer-meta" id="footer-meta">MicroVM sandbox · offline bundle</span>
+      </div>
+      <div class="footer-right">
+        <button class="text-btn" id="btn-toggle-logs" type="button">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.5 4.5 L6 8 L2.5 11.5 M7.5 11.5 L13.5 11.5"/>
+          </svg>
+          <span id="lbl-logs">Logs</span>
+        </button>
+      </div>
+    </footer>
+
+    <!-- Frosted Overlay Drawer for Live Logs & Error Diagnostics -->
+    <aside class="drawer" id="drawer" aria-hidden="true">
+      <div class="drawer-header">
+        <div class="drawer-title-group">
+          <span class="drawer-indicator" id="drawer-indicator"></span>
+          <span class="drawer-title" id="drawer-title">Runtime Diagnostics</span>
+        </div>
+        <div class="drawer-header-actions">
+          <button class="chip-btn" id="btn-copy-logs" type="button">Copy</button>
+          <button class="chip-btn" id="btn-close-drawer" type="button">Hide</button>
+        </div>
+      </div>
+
+      <div class="error-banner" id="error-banner" hidden>
+        <div class="error-headline" id="error-headline">Startup Failed</div>
+        <div class="error-hint" id="error-hint"></div>
+      </div>
+
+      <pre class="log-viewer" id="log-viewer">Waiting for runtime logs…</pre>
+
+      <div class="drawer-footer" id="error-actions" hidden>
+        <button class="action-btn secondary" id="btn-quit" type="button">Quit</button>
+        <button class="action-btn primary" id="btn-retry" type="button">Retry Startup</button>
+      </div>
+    </aside>
+  </div>
+
+  <script src="./splash.js"></script>
+</body>
+</html>
