@@ -29,6 +29,7 @@ from pkg_common import (
     detect_websa_version,
     normalize_github_url,
     run,
+    write_bundle_meta,
     write_sha256,
     zip_directory,
 )
@@ -267,6 +268,15 @@ def main() -> None:
     shutil.copy2(oci_tar, res_image / "harogic-websa-linux-arm64.oci.tar")
     shutil.copy2(entitlements_src, res_macos / "entitlements.plist")
     copy_legal_bundle(res_dir / "licenses")
+    write_bundle_meta(
+        res_dir,
+        version=version,
+        os_name="darwin",
+        arch="arm64",
+        backend="vm",
+        fmt="app",
+        asset_filename="Harogic-WebSA-macOS-arm64.zip",
+    )
 
     for exe in (
         macos_dir / BIN_NAME,

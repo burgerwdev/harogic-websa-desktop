@@ -41,6 +41,7 @@ from pkg_common import (
     normalize_github_url,
     rewrite_frontend_source_links,
     run,
+    write_bundle_meta,
     write_sha256,
     zip_directory,
 )
@@ -82,6 +83,11 @@ def build_windows_tauri(arch: str, cache_dir: Path, skip_build: bool) -> Path:
         # Ensure llvm-rc is discoverable for embedding the Windows .ico icon & manifest
         if shutil.which("llvm-rc") and "RC" not in env:
             env["RC"] = shutil.which("llvm-rc")  # type: ignore[assignment]
+        # Suppress harmless lld-link LNK4099 warnings for Microsoft CRT .lib files shipped without .pdb
+        rustflags_key = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
+        existing_rf = env.get(rustflags_key, "").strip()
+        if "/ignore:4099" not in existing_rf:
+            env[rustflags_key] = f"{existing_rf} -C link-arg=/ignore:4099".strip()
         run(
             [
                 str(cargo_xwin),
@@ -267,6 +273,15 @@ def main() -> None:
         )
 
     out_zip = dist_dir / f"{bundle_name}.zip"
+    write_bundle_meta(
+        stage_dir,
+        version=version,
+        os_name="windows",
+        arch=arch,
+        backend=args.backend,
+        fmt="zip",
+        asset_filename=out_zip.name,
+    )
     zip_directory(stage_dir, out_zip, include_root=True)
     digest = write_sha256(out_zip)
 

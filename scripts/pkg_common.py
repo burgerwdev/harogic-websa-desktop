@@ -66,6 +66,32 @@ def write_sha256(archive: Path) -> str:
     return digest
 
 
+def write_bundle_meta(
+    bundle_dir: Path,
+    *,
+    version: str,
+    os_name: str,
+    arch: str,
+    backend: str,
+    fmt: str,
+    asset_filename: str,
+) -> Path:
+    """Write bundle-meta.json so the built-in OTA updater unambiguously identifies this package."""
+    meta = {
+        "version": version,
+        "target": f"{os_name}-{arch}-{backend}-{fmt}",
+        "os": os_name,
+        "arch": arch,
+        "backend": backend,
+        "format": fmt,
+        "assetFilename": asset_filename,
+    }
+    out = bundle_dir / "bundle-meta.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
 def normalize_github_url(repo_url: Optional[str]) -> str:
     """Convert any Git clone URL into a clean browser-accessible HTTPS URL."""
     url = (repo_url or "").strip()

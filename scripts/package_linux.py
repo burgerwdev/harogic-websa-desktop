@@ -41,6 +41,7 @@ from pkg_common import (
     run,
     strip_elf,
     tar_zst_directory,
+    write_bundle_meta,
     write_sha256,
 )
 
@@ -288,7 +289,121 @@ def _assemble_native_rootfs_from_oci(
             os.chmod(dst_l, 0o755)
 
 
-def build_linux_tauri_binary(arch: str, skip_build: bool) -> Path:
+def ensure_linux_arm64_sysroot(cache_dir: Path) -> Path:
+    """Provision and cache a Debian trixie arm64 GTK3/WebKit2GTK sysroot for cross-compiling Tauri."""
+    override = os.environ.get("LINUX_ARM64_SYSROOT", "").strip()
+    if override:
+        p = Path(override).expanduser().resolve()
+        if not p.is_dir():
+            raise FileNotFoundError(f"LINUX_ARM64_SYSROOT does not exist: {p}")
+        return p
+
+    sysroot = cache_dir / "deps" / "linux-arm64-sysroot"
+    stamp = sysroot / ".sysroot-ready-v1"
+    if stamp.is_file() and (sysroot / "usr" / "lib" / "aarch64-linux-gnu" / "pkgconfig" / "webkit2gtk-4.1.pc").is_file():
+        return sysroot
+
+    container_cli = shutil.which("podman") or shutil.which("docker")
+    if not container_cli:
+        raise RuntimeError(
+            "Cross-compiling Linux ARM64 Tauri requires either LINUX_ARM64_SYSROOT or podman/docker "
+            "to build a cached Debian arm64 GTK3/WebKit2GTK sysroot."
+        )
+
+    print(f"Preparing cached Debian arm64 GTK3/WebKit2GTK sysroot at {sysroot}...", flush=True)
+    if sysroot.exists():
+        shutil.rmtree(sysroot)
+    sysroot.mkdir(parents=True, exist_ok=True)
+
+    setup_sh = r"""
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+dpkg --add-architecture arm64
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
+  libc6-dev:arm64 \
+  libgcc-14-dev:arm64 \
+  libstdc++-14-dev:arm64 \
+  libglib2.0-dev:arm64 \
+  libgtk-3-dev:arm64 \
+  libsoup-3.0-dev:arm64 \
+  libwebkit2gtk-4.1-dev:arm64 \
+  libjavascriptcoregtk-4.1-dev:arm64 \
+  libgdk-pixbuf-2.0-dev:arm64 \
+  libpango1.0-dev:arm64 \
+  libcairo2-dev:arm64 \
+  libatk1.0-dev:arm64 \
+  libxdo-dev:arm64 \
+  pkg-config
+
+mkdir -p /out/usr/lib /out/usr/include /out/usr/share
+cp -a /usr/include/. /out/usr/include/
+cp -a /usr/lib/aarch64-linux-gnu /out/usr/lib/
+if [ -d /usr/lib/gcc/aarch64-linux-gnu ]; then
+  mkdir -p /out/usr/lib/gcc
+  cp -a /usr/lib/gcc/aarch64-linux-gnu /out/usr/lib/gcc/
+fi
+if [ -d /usr/share/pkgconfig ]; then
+  cp -a /usr/share/pkgconfig /out/usr/share/
+fi
+if [ -e /out/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 ]; then
+  ln -sfn aarch64-linux-gnu/ld-linux-aarch64.so.1 /out/usr/lib/ld-linux-aarch64.so.1
+fi
+ln -sfn usr/lib /out/lib
+ln -sfn usr/lib /out/lib64
+
+# Rewrite absolute symlinks inside /out to relative paths so clang/lld --sysroot resolves them cleanly
+python3 - <<'PY' || true
+import os
+from pathlib import Path
+root = Path("/out")
+for dp, dns, fns in os.walk(root):
+    for name in list(dns) + list(fns):
+        p = Path(dp) / name
+        if p.is_symlink():
+            target = os.readlink(p)
+            if target.startswith("/"):
+                rel = os.path.relpath(root / target.lstrip("/"), p.parent)
+                p.unlink()
+                p.symlink_to(rel)
+PY
+"""
+    # Fallback pure-shell symlink fixer in case python3 is absent in debian:trixie-slim
+    setup_sh += r"""
+if ! command -v python3 >/dev/null 2>&1; then
+  find /out -type l | while read -r link; do
+    tgt="$(readlink "$link")"
+    case "$tgt" in
+      /*)
+        # Convert /lib/... or /usr/... relative to /out
+        rel_dir="$(dirname "$link")"
+        new_tgt="$(realpath --relative-to="$rel_dir" -m "/out$tgt")"
+        ln -sfn "$new_tgt" "$link"
+        ;;
+    esac
+  done
+fi
+"""
+    run(
+        [
+            container_cli,
+            "run",
+            "--rm",
+            "--platform",
+            "linux/amd64",
+            "-v",
+            f"{sysroot}:/out",
+            "docker.io/library/debian:trixie-slim",
+            "sh",
+            "-c",
+            setup_sh,
+        ]
+    )
+    stamp.write_text("debian-trixie-arm64-v1\n", encoding="utf-8")
+    return sysroot
+
+
+def build_linux_tauri_binary(arch: str, skip_build: bool, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
     rust_target = "x86_64-unknown-linux-gnu" if arch == "x86_64" else "aarch64-unknown-linux-gnu"
     host_arch = platform.machine()
     native_host = (arch == "x86_64" and host_arch in ("x86_64", "amd64")) or (
@@ -303,6 +418,20 @@ def build_linux_tauri_binary(arch: str, skip_build: bool) -> Path:
 
     bin_path = DESKTOP_TAURI / "target" / rust_target / "release" / BIN_NAME
     if not (skip_build and bin_path.is_file()):
+        env = os.environ.copy()
+        if arch == "arm64" and not env.get("PKG_CONFIG_SYSROOT_DIR") and not env.get("PKG_CONFIG_aarch64_unknown_linux_gnu"):
+            sysroot = ensure_linux_arm64_sysroot(cache_dir)
+            wrapper = REPO_ROOT / "scripts" / "linux-arm64-clang.sh"
+            os.chmod(wrapper, 0o755)
+            env["LINUX_ARM64_SYSROOT"] = str(sysroot)
+            env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"] = str(wrapper)
+            env["CC_aarch64_unknown_linux_gnu"] = str(wrapper)
+            env["CXX_aarch64_unknown_linux_gnu"] = str(wrapper)
+            env["AR_aarch64_unknown_linux_gnu"] = shutil.which("llvm-ar") or "ar"
+            env["PKG_CONFIG_ALLOW_CROSS"] = "1"
+            env["PKG_CONFIG_SYSROOT_DIR"] = str(sysroot)
+            env["PKG_CONFIG_LIBDIR"] = f"{sysroot}/usr/lib/aarch64-linux-gnu/pkgconfig:{sysroot}/usr/share/pkgconfig"
+            env.pop("PKG_CONFIG_PATH", None)
         run(
             [
                 "cargo",
@@ -312,7 +441,8 @@ def build_linux_tauri_binary(arch: str, skip_build: bool) -> Path:
                 "--release",
                 "--target",
                 rust_target,
-            ]
+            ],
+            env=env,
         )
     return bin_path
 
@@ -371,7 +501,7 @@ def build_appimage(
         os.chmod(usr_bin / BIN_NAME, 0o755)
 
         for item in stage_dir.iterdir():
-            if item.name in ("Harogic-WebSA", "Harogic-WebSA.desktop", "icon.png"):
+            if item.name in ("Harogic-WebSA", "Harogic-WebSA.desktop", "icon.png", "bundle-meta.json"):
                 continue
             target = usr_share / item.name
             if item.is_dir() and not item.is_symlink():
@@ -380,6 +510,16 @@ def build_appimage(
                 target.symlink_to(os.readlink(item))
             else:
                 shutil.copy2(item, target)
+
+        write_bundle_meta(
+            usr_share,
+            version=version,
+            os_name="linux",
+            arch=arch,
+            backend=backend,
+            fmt="appimage",
+            asset_filename=out_appimage.name,
+        )
 
         shutil.copy2(DESKTOP_TAURI / "icons" / "128x128@2x.png", appdir / "harogic-websa.png")
         (appdir / ".DirIcon").symlink_to("harogic-websa.png")
@@ -477,7 +617,7 @@ def main() -> None:
     github_url = args.github_url.strip() or normalize_github_url(args.websa_repo)
     version = detect_websa_version(websa_dir=websa_dir)
 
-    tauri_bin = build_linux_tauri_binary(arch, skip_build=args.skip_tauri_build)
+    tauri_bin = build_linux_tauri_binary(arch, skip_build=args.skip_tauri_build, cache_dir=cache_dir)
     udev_rules = REPO_ROOT / "linux" / "70-websa-analyzers.rules"
 
     if args.backend == "native":
@@ -610,6 +750,15 @@ def main() -> None:
     outputs = []
     if args.format in ("all", "tar"):
         out_arc = dist_dir / f"{bundle_name}.tar.zst"
+        write_bundle_meta(
+            stage_dir,
+            version=version,
+            os_name="linux",
+            arch=arch,
+            backend=args.backend,
+            fmt="tar",
+            asset_filename=out_arc.name,
+        )
         tar_zst_directory(stage_dir, out_arc, level=19)
         digest = write_sha256(out_arc)
         outputs.append(("Archive", out_arc, digest))

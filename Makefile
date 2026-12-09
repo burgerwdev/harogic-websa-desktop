@@ -80,7 +80,7 @@ endif
 
 .PHONY: help deps oci-amd64 oci-arm64 \
 	macos-arm64 linux-x86_64 linux-x86_64-appimage linux-arm64 linux-arm64-appimage windows-amd64 windows-arm64 \
-	all all-vm clean distclean
+	all all-vm release-manifest clean distclean
 
 help:
 	@echo "Harogic WebSA Cross-Platform Packager"
@@ -96,6 +96,7 @@ help:
 	@echo "  make windows-arm64         Build Windows ARM64 .zip (default: WHPX gvx + Tauri)"
 	@echo "  make all                   Build all targets in ALL_TARGETS using configured backends"
 	@echo "  make all-vm                Build all 5 platform bundles using gvx sandbox backend"
+	@echo "  make release-manifest      Generate dist/latest.json OTA update manifest from dist/"
 	@echo ""
 	@echo "Utility & Cleanup Targets:"
 	@echo "  make deps                  Resolve/fetch harogic-websa and vendor HTRA SDK"
@@ -169,6 +170,9 @@ all:
 
 all-vm:
 	@$(MAKE) --no-print-directory all LINUX_BACKEND=vm WIN_BACKEND=vm
+
+release-manifest:
+	@$(COMMON_ENV) $(PYTHON) scripts/gen_update_manifest.py
 
 clean:
 	@echo "Cleaning intermediate build artifacts and staged directories..."

@@ -1,7 +1,11 @@
 mod platform;
 mod runtime;
+mod updater;
+
+pub use updater::installer::maybe_run_apply_helper_from_args;
 
 use runtime::{BootObserver, BootUpdate, LaunchConfig, RuntimeProcesses};
+use updater::{UpdaterManager, UpdaterSnapshot};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +28,8 @@ struct AppState {
     service_url: Mutex<Option<String>>,
     data_dir: Mutex<Option<PathBuf>>,
     recordings_dir: Mutex<Option<PathBuf>>,
+    updater: Arc<UpdaterManager>,
+    auto_check_started: AtomicBool,
 }
 
 impl AppState {
@@ -46,7 +52,11 @@ impl AppState {
                 format!("ZERO-COPY SHM · {}", config.shm_size.to_uppercase())
             },
             endpoint: format!("127.0.0.1:{}", config.preferred_port),
-            footer_meta: format!("harogic-websa · {}", platform::guest_arch()),
+            footer_meta: format!(
+                "v{} · harogic-websa · {}",
+                env!("CARGO_PKG_VERSION"),
+                platform::guest_arch()
+            ),
             usb_status: "scanning".into(),
             usb_label: None,
             title_override: None,
@@ -55,6 +65,11 @@ impl AppState {
             hint: None,
             logs: Vec::new(),
         };
+        let state_base = config
+            .state_dir
+            .clone()
+            .or_else(|| platform::default_state_base().ok())
+            .unwrap_or_else(|| std::env::temp_dir().join("harogic-websa"));
         Self {
             config,
             latest_boot: Mutex::new(initial),
@@ -66,6 +81,8 @@ impl AppState {
             service_url: Mutex::new(None),
             data_dir: Mutex::new(None),
             recordings_dir: Mutex::new(None),
+            updater: Arc::new(UpdaterManager::new(state_base)),
+            auto_check_started: AtomicBool::new(false),
         }
     }
 
@@ -119,6 +136,155 @@ fn cancel_and_quit(app: AppHandle, state: tauri::State<'_, AppState>) {
 #[tauri::command]
 fn retry_startup(app: AppHandle) {
     start_boot_sequence(app);
+}
+
+#[tauri::command]
+fn updater_get_snapshot(state: tauri::State<'_, AppState>) -> UpdaterSnapshot {
+    state.updater.snapshot()
+}
+
+#[tauri::command]
+fn updater_set_tab(app: AppHandle, state: tauri::State<'_, AppState>, tab: String) {
+    state.updater.set_active_tab(&app, &tab);
+}
+
+#[tauri::command]
+fn updater_check_now(app: AppHandle, state: tauri::State<'_, AppState>) {
+    state.updater.check_for_updates(app, false, None);
+}
+
+#[tauri::command]
+fn updater_start_download(app: AppHandle, state: tauri::State<'_, AppState>) {
+    state.updater.start_download(app, None);
+}
+
+#[tauri::command]
+fn updater_pause_download(state: tauri::State<'_, AppState>) {
+    state.updater.pause_download();
+}
+
+#[tauri::command]
+fn updater_cancel_download(app: AppHandle, state: tauri::State<'_, AppState>) {
+    state.updater.cancel_download(&app);
+}
+
+#[tauri::command]
+fn updater_skip_version(app: AppHandle, state: tauri::State<'_, AppState>) -> UpdaterSnapshot {
+    state.updater.skip_current_release(&app)
+}
+
+#[tauri::command]
+fn updater_clear_skipped_version(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> UpdaterSnapshot {
+    state.updater.clear_skipped_version(&app)
+}
+
+#[tauri::command]
+fn updater_update_settings(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    auto_check: bool,
+    auto_download: bool,
+    include_prereleases: bool,
+    custom_feed_url: String,
+) -> UpdaterSnapshot {
+    state.updater.update_settings(
+        &app,
+        auto_check,
+        auto_download,
+        include_prereleases,
+        custom_feed_url,
+    )
+}
+
+#[tauri::command]
+fn updater_clear_cache(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<UpdaterSnapshot, String> {
+    state.updater.clear_cache(&app)
+}
+
+#[tauri::command]
+fn updater_open_release_page(state: tauri::State<'_, AppState>) {
+    state.updater.open_release_page();
+}
+
+#[tauri::command]
+fn updater_open_external_url(url: String) {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        platform::open_url(trimmed);
+    }
+}
+
+#[tauri::command]
+fn updater_reveal_downloaded(state: tauri::State<'_, AppState>) {
+    state.updater.reveal_downloaded_folder();
+}
+
+#[tauri::command]
+fn updater_close_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("updater") {
+        let _ = win.close();
+    }
+}
+
+#[tauri::command]
+fn updater_install_and_restart(app: AppHandle) {
+    let app_bg = app.clone();
+    std::thread::spawn(move || {
+        let state = app_bg.state::<AppState>();
+        let staged = match state.updater.stage_for_install(&app_bg) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        // Stop backend runtimes cleanly so USB handles and file locks are released before replacement
+        state.shutdown_all();
+        if let Err(err) = updater::installer::spawn_apply_relay(&staged) {
+            let _ = app_bg.emit("updater-install-error", err);
+            return;
+        }
+        app_bg.exit(0);
+    });
+}
+
+fn open_updater_window(app: &AppHandle, tab: &str, trigger_check: bool) {
+    let state = app.state::<AppState>();
+    state.updater.set_active_tab(app, tab);
+
+    if let Some(win) = app.get_webview_window("updater") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    } else {
+        let builder = WebviewWindowBuilder::new(app, "updater", WebviewUrl::App("updater.html".into()))
+            .title("Harogic WebSA · Software Update")
+            .inner_size(560.0, 560.0)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(true)
+            .decorations(false)
+            .transparent(true)
+            .shadow(true)
+            .center()
+            .visible(true);
+        if let Ok(win) = builder.build() {
+            let _ = win.set_focus();
+        }
+    }
+
+    if trigger_check {
+        let cur_status = state.updater.snapshot().status;
+        if !matches!(
+            cur_status.as_str(),
+            "checking" | "downloading" | "verifying" | "installing" | "ready" | "paused"
+        ) {
+            state.updater.check_for_updates(app.clone(), false, None);
+        }
+    }
 }
 
 fn unique_download_path(dir: &Path, suggested: &Path) -> PathBuf {
@@ -262,6 +428,20 @@ fn start_boot_sequence(app: AppHandle) {
                 *state.service_url.lock().unwrap() = Some(ok.url.clone());
                 *state.data_dir.lock().unwrap() = Some(ok.data_dir);
                 *state.recordings_dir.lock().unwrap() = Some(ok.recordings_dir);
+                state
+                    .updater
+                    .update_runtime_context(&ok.bundle_dir, ok.backend, ok.state_base);
+                if !state.auto_check_started.swap(true, Ordering::SeqCst) {
+                    let notify: Arc<dyn Fn(&AppHandle) + Send + Sync> = Arc::new(|app_h| {
+                        let app_ui = app_h.clone();
+                        let _ = app_h.run_on_main_thread(move || {
+                            open_updater_window(&app_ui, "update", false);
+                        });
+                    });
+                    state
+                        .updater
+                        .schedule_startup_auto_check(app.clone(), notify);
+                }
                 // Let the user see the 100% locked spectrum flash briefly (~320ms) before opening main workspace
                 std::thread::sleep(Duration::from_millis(320));
                 if cancelled.load(Ordering::SeqCst) {
@@ -310,6 +490,10 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
         .build(app)?;
     let open_data = MenuItemBuilder::with_id("open-data-dir", "Open App Data Folder")
         .build(app)?;
+    let check_updates = MenuItemBuilder::with_id("check-updates", "Check for Updates…")
+        .build(app)?;
+    let update_settings = MenuItemBuilder::with_id("update-settings", "Update Settings…")
+        .build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit-websa", "Quit Harogic WebSA")
         .accelerator("CmdOrCtrl+Q")
         .build(app)?;
@@ -317,6 +501,8 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
     #[cfg(target_os = "macos")]
     let app_submenu = SubmenuBuilder::new(app, "Harogic WebSA")
         .item(&PredefinedMenuItem::about(app, Some("About Harogic WebSA"), None)?)
+        .item(&check_updates)
+        .item(&update_settings)
         .separator()
         .item(&PredefinedMenuItem::hide(app, None)?)
         .item(&PredefinedMenuItem::hide_others(app, None)?)
@@ -334,7 +520,12 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
         .item(&open_data);
     #[cfg(not(target_os = "macos"))]
     {
-        workspace_builder = workspace_builder.separator().item(&quit_item);
+        workspace_builder = workspace_builder
+            .separator()
+            .item(&check_updates)
+            .item(&update_settings)
+            .separator()
+            .item(&quit_item);
     }
     let workspace_submenu = workspace_builder.build()?;
 
@@ -378,7 +569,22 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_boot_state,
             cancel_and_quit,
-            retry_startup
+            retry_startup,
+            updater_get_snapshot,
+            updater_set_tab,
+            updater_check_now,
+            updater_start_download,
+            updater_pause_download,
+            updater_cancel_download,
+            updater_install_and_restart,
+            updater_skip_version,
+            updater_clear_skipped_version,
+            updater_update_settings,
+            updater_clear_cache,
+            updater_open_release_page,
+            updater_open_external_url,
+            updater_reveal_downloaded,
+            updater_close_window
         ])
         .setup(|app| {
             if let Ok(menu) = build_app_menu(app.handle()) {
@@ -424,6 +630,12 @@ pub fn run() {
                     if let Some(d) = dir {
                         platform::open_folder(&d);
                     }
+                }
+                "check-updates" => {
+                    open_updater_window(app, "update", true);
+                }
+                "update-settings" => {
+                    open_updater_window(app, "settings", false);
                 }
                 "quit-websa" => {
                     state.shutdown_all();

@@ -185,6 +185,9 @@ pub struct BootSuccess {
     pub port: u16,
     pub data_dir: PathBuf,
     pub recordings_dir: PathBuf,
+    pub bundle_dir: PathBuf,
+    pub backend: BackendKind,
+    pub state_base: PathBuf,
 }
 
 pub trait BootObserver: Send + Sync {
@@ -392,9 +395,9 @@ fn pick_available_port(preferred: u16, observer: &Arc<dyn BootObserver>) -> Resu
 }
 
 fn generate_hex_token() -> String {
-    let mut bytes = [0u8; 16];
     #[cfg(unix)]
     {
+        let mut bytes = [0u8; 16];
         if let Ok(mut f) = File::open("/dev/urandom") {
             if f.read_exact(&mut bytes).is_ok() {
                 return bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -527,6 +530,9 @@ fn wait_for_http_ready(
                     port,
                     data_dir,
                     recordings_dir,
+                    bundle_dir: PathBuf::new(),
+                    backend: BackendKind::Vm,
+                    state_base: PathBuf::new(),
                 });
             }
             Err(err) => {
@@ -938,14 +944,16 @@ pub fn boot_runtime(
     };
     let footer_meta = if backend == BackendKind::Vm {
         format!(
-            "vm · {} · {} · mem {}",
+            "v{} · vm · {} · {} · mem {}",
+            env!("CARGO_PKG_VERSION"),
             platform::guest_arch(),
             if cfg.fake { "sim" } else { transport.as_str() },
             cfg.memory
         )
     } else {
         format!(
-            "native · {} · {}",
+            "v{} · native · {} · {}",
+            env!("CARGO_PKG_VERSION"),
             platform::guest_arch(),
             if cfg.fake { "sim" } else { "direct-usb" }
         )
@@ -1046,7 +1054,13 @@ pub fn boot_runtime(
                 cancelled,
                 observer,
                 &mut state,
-            );
+            )
+            .map(|mut ok| {
+                ok.bundle_dir = bundle_dir;
+                ok.backend = backend;
+                ok.state_base = state_base;
+                ok
+            });
         }
         BackendKind::NativeDirect => {
             return boot_native_direct(
@@ -1060,7 +1074,13 @@ pub fn boot_runtime(
                 cancelled,
                 observer,
                 &mut state,
-            );
+            )
+            .map(|mut ok| {
+                ok.bundle_dir = bundle_dir;
+                ok.backend = backend;
+                ok.state_base = state_base;
+                ok
+            });
         }
         BackendKind::Vm => {}
     }
@@ -1107,9 +1127,18 @@ pub fn boot_runtime(
         state.step = "image_load".into();
         state.percent = 42;
         observer.on_update(state.clone());
-        observer.on_log(
-            "First launch: compiling offline OCI image into local EROFS cache...".to_string(),
-        );
+        if stamp_path.is_file() {
+            observer.on_log(
+                "Detected updated OCI image; clearing stale EROFS cache before reload..."
+                    .to_string(),
+            );
+            let _ = fs::remove_dir_all(&cache_dir);
+            let _ = fs::create_dir_all(&cache_dir);
+        } else {
+            observer.on_log(
+                "First launch: compiling offline OCI image into local EROFS cache...".to_string(),
+            );
+        }
 
         let load_t0 = Instant::now();
         let mut cmd = Command::new(&bins.vm_runner);
@@ -1482,4 +1511,10 @@ pub fn boot_runtime(
         &mut state,
         hint,
     )
+    .map(|mut ok| {
+        ok.bundle_dir = bundle_dir;
+        ok.backend = backend;
+        ok.state_base = state_base;
+        ok
+    })
 }

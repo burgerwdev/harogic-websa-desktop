@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Harogic WebSA · Software Update</title>
+  <link rel="stylesheet" href="./updater.css" />
+</head>
+<body>
+  <div class="updater-shell" id="updater-shell">
+    <div class="ambient ambient-emerald" aria-hidden="true"></div>
+    <div class="ambient ambient-cyan" aria-hidden="true"></div>
+    <div class="top-sheen" aria-hidden="true"></div>
+
+    <!-- Draggable Header -->
+    <header class="header" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <div class="brand-icon" data-tauri-drag-region>
+          <svg viewBox="0 0 64 64" width="32" height="32" aria-hidden="true">
+            <defs>
+              <linearGradient id="uBg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#132033"/>
+                <stop offset="100%" stop-color="#070c14"/>
+              </linearGradient>
+              <linearGradient id="uTrace" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0%" stop-color="#38bdf8"/>
+                <stop offset="50%" stop-color="#00ff6a"/>
+                <stop offset="100%" stop-color="#38bdf8"/>
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#uBg)" stroke="rgba(134,239,172,0.32)" stroke-width="1.5"/>
+            <path d="M9 44 L17 42 L22 31 L27 42 L32 18 L37 42 L43 32 L48 43 L55 44"
+                  fill="none" stroke="url(#uTrace)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+            <polygon points="32,12 36,18 32,24 28,18" fill="#09101a" stroke="#facc15" stroke-width="2"/>
+          </svg>
+        </div>
+        <div class="brand-text" data-tauri-drag-region>
+          <div class="brand-title-row" data-tauri-drag-region>
+            <span class="window-title" id="lbl-window-title">Software Update</span>
+            <span class="badge-chip" id="target-badge">Detecting…</span>
+          </div>
+          <div class="brand-sub" id="lbl-current-ver" data-tauri-drag-region>Harogic WebSA</div>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn active" id="tab-update" type="button" role="tab" aria-selected="true">
+            <span id="lbl-tab-update">Update</span>
+            <span class="tab-dot" id="update-dot" hidden></span>
+          </button>
+          <button class="tab-btn" id="tab-settings" type="button" role="tab" aria-selected="false">
+            <span id="lbl-tab-settings">Settings</span>
+          </button>
+        </div>
+        <button class="lang-btn" id="btn-lang" type="button" title="Switch Language / 切换语言">中文</button>
+        <button class="icon-close-btn" id="btn-close" type="button" title="Close" aria-label="Close">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M3.5 3.5 L12.5 12.5 M12.5 3.5 L3.5 12.5"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Body -->
+    <main class="content">
+      <!-- UPDATE TAB -->
+      <section class="panel" id="panel-update">
+        <!-- Hero State (Idle / Checking / UpToDate / Check Error) -->
+        <div class="hero-card" id="hero-card">
+          <div class="hero-icon-wrap" id="hero-icon-wrap">
+            <div class="hero-spinner" id="hero-spinner" hidden></div>
+            <svg class="hero-svg" id="hero-svg-ok" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" hidden>
+              <path d="M20 6 L9 17 L4 12"/>
+            </svg>
+            <svg class="hero-svg" id="hero-svg-idle" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+              <polyline points="21 3 21 9 15 9"/>
+            </svg>
+            <svg class="hero-svg" id="hero-svg-err" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" hidden>
+              <circle cx="12" cy="12" r="9"/>
+              <line x1="12" y1="8" x2="12" y2="12"/>
+              <line x1="12" y1="16" x2="12.01" y2="16"/>
+            </svg>
+          </div>
+          <h2 class="hero-title" id="hero-title">Check for Updates</h2>
+          <p class="hero-desc" id="hero-desc">Keep Harogic WebSA up to date with the latest DSP engine, decoders, and stability improvements.</p>
+          <div class="hero-meta" id="hero-meta"></div>
+          <div class="hero-error-box" id="hero-error-box" hidden></div>
+          <div class="hero-actions">
+            <button class="action-btn primary" id="btn-hero-check" type="button">Check Now</button>
+            <button class="action-btn secondary" id="btn-hero-releases" type="button">Release Page</button>
+          </div>
+        </div>
+
+        <!-- Release Available / Downloading / Ready View -->
+        <div class="release-view" id="release-view" hidden>
+          <!-- Version Banner -->
+          <div class="version-card">
+            <div class="version-left">
+              <div class="version-flow">
+                <span class="ver-pill old" id="ver-current">v1.12.35</span>
+                <svg class="ver-arrow" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3 8h10M9 4l4 4-4 4"/>
+                </svg>
+                <span class="ver-pill new" id="ver-remote">v1.13.0</span>
+                <span class="ver-pill beta" id="ver-prerelease" hidden>BETA</span>
+              </div>
+              <div class="version-submeta" id="ver-meta-line"></div>
+            </div>
+            <button class="chip-btn" id="btn-release-page" type="button">GitHub ↗</button>
+          </div>
+
+          <!-- Release Notes Card -->
+          <div class="notes-card">
+            <div class="notes-header">
+              <span class="notes-title" id="lbl-whats-new">What's New</span>
+              <span class="notes-asset" id="lbl-asset-name"></span>
+            </div>
+            <div class="notes-body" id="notes-body"></div>
+          </div>
+
+          <!-- Download Progress / Status Box -->
+          <div class="progress-card" id="progress-card" hidden>
+            <div class="progress-top">
+              <div class="progress-label-row">
+                <span class="progress-status" id="dl-status-text">Downloading…</span>
+                <span class="resumed-pill" id="dl-resumed-pill" hidden>Resumed</span>
+              </div>
+              <span class="progress-pct" id="dl-pct">0%</span>
+            </div>
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="progress-fill" id="dl-fill" style="width: 0%">
+                <div class="progress-shimmer" id="dl-shimmer"></div>
+              </div>
+            </div>
+            <div class="progress-bottom">
+              <span class="progress-bytes" id="dl-bytes">0 MB / 0 MB</span>
+              <span class="progress-speed" id="dl-speed"></span>
+            </div>
+          </div>
+
+          <!-- Error / Readonly Notice -->
+          <div class="notice-banner error" id="release-error-banner" hidden></div>
+          <div class="notice-banner warn" id="readonly-banner" hidden></div>
+        </div>
+      </section>
+
+      <!-- SETTINGS TAB -->
+      <section class="panel" id="panel-settings" hidden>
+        <div class="settings-scroll">
+          <div class="settings-group">
+            <div class="group-title" id="lbl-group-behavior">Automatic Updates</div>
+
+            <label class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name" id="lbl-auto-check">Check for updates automatically</div>
+                <div class="setting-desc" id="lbl-auto-check-desc">Silently check for new versions shortly after launch without interrupting your workspace.</div>
+              </div>
+              <span class="toggle">
+                <input type="checkbox" id="chk-auto-check" />
+                <span class="toggle-track"></span>
+              </span>
+            </label>
+
+            <label class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name" id="lbl-auto-download">Download updates in background</div>
+                <div class="setting-desc" id="lbl-auto-download-desc">Automatically fetch verified release packages with resume support and prompt when ready to install.</div>
+              </div>
+              <span class="toggle">
+                <input type="checkbox" id="chk-auto-download" />
+                <span class="toggle-track"></span>
+              </span>
+            </label>
+
+            <label class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name" id="lbl-prerelease">Include pre-release versions</div>
+                <div class="setting-desc" id="lbl-prerelease-desc">Receive early beta releases and preview builds before stable release.</div>
+              </div>
+              <span class="toggle">
+                <input type="checkbox" id="chk-prerelease" />
+                <span class="toggle-track"></span>
+              </span>
+            </label>
+          </div>
+
+          <div class="settings-group">
+            <div class="group-title" id="lbl-group-source">Update Source</div>
+            <div class="feed-box">
+              <label class="feed-label" for="input-feed-url" id="lbl-feed-url">Custom Feed URL (Optional)</label>
+              <div class="feed-input-row">
+                <input
+                  type="url"
+                  class="text-input"
+                  id="input-feed-url"
+                  placeholder="Default: GitHub Releases (latest.json / API)"
+                  spellcheck="false"
+                  autocomplete="off"
+                />
+                <button class="chip-btn primary-chip" id="btn-save-feed" type="button">Save</button>
+              </div>
+              <div class="setting-desc" id="lbl-feed-hint">Leave empty to use official GitHub Releases. Supports custom latest.json mirrors or LAN servers.</div>
+            </div>
+          </div>
+
+          <div class="settings-group">
+            <div class="group-title" id="lbl-group-storage">Package &amp; Cache</div>
+            <div class="info-row">
+              <span class="info-key" id="lbl-info-pkg">Distribution</span>
+              <span class="info-val mono" id="val-info-pkg">—</span>
+            </div>
+            <div class="info-row" id="row-skipped" hidden>
+              <span class="info-key" id="lbl-info-skipped">Skipped Version</span>
+              <div class="info-val-actions">
+                <span class="info-val mono" id="val-info-skipped">—</span>
+                <button class="chip-btn" id="btn-clear-skipped" type="button">Restore</button>
+              </div>
+            </div>
+            <div class="info-row">
+              <span class="info-key" id="lbl-info-cache">Update Cache</span>
+              <div class="info-val-actions">
+                <span class="info-val mono" id="val-info-cache">0 MB</span>
+                <button class="chip-btn" id="btn-clear-cache" type="button">Clear</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Action Footer (Shown on Update tab when release is present, plus subtle toast) -->
+    <footer class="footer" id="updater-footer">
+      <div class="footer-left">
+        <span class="toast" id="toast-msg"></span>
+        <button class="link-btn" id="btn-skip" type="button" hidden>Skip This Version</button>
+        <button class="link-btn" id="btn-cancel-dl" type="button" hidden>Cancel</button>
+        <button class="link-btn" id="btn-open-folder" type="button" hidden>Open Folder</button>
+      </div>
+      <div class="footer-right" id="footer-right-actions">
+        <button class="action-btn secondary" id="btn-secondary" type="button" hidden>Later</button>
+        <button class="action-btn primary" id="btn-primary" type="button" hidden>Download Update</button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="./updater.js"></script>
+</body>
+</html>
