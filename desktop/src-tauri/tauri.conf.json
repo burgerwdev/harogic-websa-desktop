@@ -12,10 +12,14 @@
     "windows": [
       {
         "label": "splash",
-        "title": "Harogic WebSA",
+        "title": "Harogic WebSA · Starting",
         "url": "index.html",
         "width": 560,
         "height": 392,
+        "minWidth": 560,
+        "minHeight": 392,
+        "maxWidth": 560,
+        "maxHeight": 392,
         "resizable": false,
         "maximizable": false,
         "minimizable": false,
@@ -23,7 +27,7 @@
         "transparent": true,
         "shadow": true,
         "center": true,
-        "visible": true
+        "visible": false
       }
     ],
     "security": {

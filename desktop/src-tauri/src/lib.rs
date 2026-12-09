@@ -251,6 +251,24 @@ fn updater_install_and_restart(app: AppHandle) {
     });
 }
 
+#[cfg(target_os = "linux")]
+fn configure_floating_window(win: &tauri::WebviewWindow, parent: Option<&tauri::WebviewWindow>) {
+    use gtk::prelude::GtkWindowExt;
+    if let Ok(gtk_win) = win.gtk_window() {
+        // Hint X11/XWayland tiling WMs (e.g. bspwm, i3) to float while keeping keyboard/pointer
+        // interactivity for the close button, diagnostics drawer, and retry actions.
+        gtk_win.set_type_hint(gtk::gdk::WindowTypeHint::Dialog);
+        if let Some(parent_win) = parent {
+            if let Ok(parent_gtk) = parent_win.gtk_window() {
+                gtk_win.set_transient_for(Some(&parent_gtk));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_floating_window(_win: &tauri::WebviewWindow, _parent: Option<&tauri::WebviewWindow>) {}
+
 fn open_updater_window(app: &AppHandle, tab: &str, trigger_check: bool) {
     let state = app.state::<AppState>();
     state.updater.set_active_tab(app, tab);
@@ -263,6 +281,8 @@ fn open_updater_window(app: &AppHandle, tab: &str, trigger_check: bool) {
         let builder = WebviewWindowBuilder::new(app, "updater", WebviewUrl::App("updater.html".into()))
             .title("Harogic WebSA · Software Update")
             .inner_size(560.0, 560.0)
+            .min_inner_size(560.0, 560.0)
+            .max_inner_size(560.0, 560.0)
             .resizable(false)
             .maximizable(false)
             .minimizable(true)
@@ -270,8 +290,11 @@ fn open_updater_window(app: &AppHandle, tab: &str, trigger_check: bool) {
             .transparent(true)
             .shadow(true)
             .center()
-            .visible(true);
+            .visible(false);
         if let Ok(win) = builder.build() {
+            let main_win = app.get_webview_window("main");
+            configure_floating_window(&win, main_win.as_ref());
+            let _ = win.show();
             let _ = win.set_focus();
         }
     }
@@ -587,6 +610,10 @@ pub fn run() {
             updater_close_window
         ])
         .setup(|app| {
+            if let Some(splash) = app.get_webview_window("splash") {
+                configure_floating_window(&splash, None);
+                let _ = splash.show();
+            }
             if let Ok(menu) = build_app_menu(app.handle()) {
                 #[cfg(target_os = "macos")]
                 let _ = app.set_menu(menu);
