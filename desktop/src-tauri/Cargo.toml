@@ -1,6 +1,6 @@
 [package]
 name = "harogic-websa-desktop"
-version = "1.12.34"
+version = "1.12.35"
 description = "Harogic WebSA Cross-Platform Desktop Application"
 authors = ["Harogic WebSA Contributors"]
 license = "Apache-2.0"

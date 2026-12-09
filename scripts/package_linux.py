@@ -4,7 +4,7 @@
 Backends:
   - native (default): Self-contained Linux native runtime (bwrap + private glibc +
                       vendor HTRA SDK + decoders) wrapped with the Rust Tauri v2 desktop app.
-  - vm     (optional): MicroVM sandbox (zero-copy USB SHM + slimmed OCI image) wrapped with
+  - vm     (optional): gvx (gVisor) sandbox (zero-copy USB SHM + slimmed OCI image) wrapped with
                        the Rust Tauri v2 desktop app.
 
 All signal recordings are persisted directly to the host storage directory
@@ -24,7 +24,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from build_oci import build_oci_image
+from build_oci import _extract_existing_oci_layer, build_oci_image
 from fetch_deps import resolve_appimagetool, resolve_htra_sdk, resolve_onnxruntime, resolve_websa
 from pkg_common import (
     DEFAULT_BUILD_DIR,
@@ -229,6 +229,65 @@ def assemble_native_rootfs_x86_64(
     strip_elf(out_rootfs / "opt" / "htraapi" / "lib" / "x86_64" / "libhtraapi.so.0", shared=True)
 
 
+def _assemble_native_rootfs_from_oci(
+    oci_tar: Path,
+    out_rootfs: Path,
+    arch: str,
+    build_dir: Path,
+) -> None:
+    """Derive a slimmed Linux native (bwrap) rootfs directly from the verified slim OCI image."""
+    if out_rootfs.exists():
+        shutil.rmtree(out_rootfs)
+    out_rootfs.mkdir(parents=True, exist_ok=True)
+    _extract_existing_oci_layer(oci_tar, out_rootfs)
+
+    # Ensure native bwrap mountpoints exist
+    for d in ("dev", "proc", "sys", "recordings", "state", "run/udev", "run/dbus", "tmp", "usr/bin", "usr/lib"):
+        (out_rootfs / d).mkdir(parents=True, exist_ok=True)
+    (out_rootfs / "run" / "dbus" / "system_bus_socket").touch()
+
+    # Remove gvx-only entrypoint & USB RPC bridge shim (native bwrap opens host /dev/bus/usb directly)
+    for gvx_only in (
+        out_rootfs / "app" / "entrypoint",
+        out_rootfs / "usr" / "lib" / "harogic" / "bridge" / "libusb-1.0.so.0",
+    ):
+        if gvx_only.is_file() or gvx_only.is_symlink():
+            gvx_only.unlink()
+
+    # Inject matching-architecture bwrap + its direct libcap dependency
+    if arch == "x86_64":
+        bwrap_src = shutil.which("bwrap")
+        if not bwrap_src:
+            raise FileNotFoundError("bubblewrap (bwrap) is required for Linux x86_64 native bundle")
+        shutil.copy2(bwrap_src, out_rootfs / "usr" / "bin" / "bwrap")
+        os.chmod(out_rootfs / "usr" / "bin" / "bwrap", 0o755)
+        strip_elf(out_rootfs / "usr" / "bin" / "bwrap", shared=False)
+        for cap_cand in (Path("/usr/lib/libcap.so.2"), Path("/lib/x86_64-linux-gnu/libcap.so.2")):
+            if cap_cand.is_file():
+                dst_cap = out_rootfs / "usr" / "lib" / "libcap.so.2"
+                if dst_cap.exists() or dst_cap.is_symlink():
+                    dst_cap.unlink()
+                shutil.copy2(cap_cand.resolve(), dst_cap)
+                os.chmod(dst_cap, 0o755)
+                strip_elf(dst_cap, shared=True)
+                break
+    else:
+        native_dir = build_dir / "linux-arm64" / "native"
+        bwrap_src = native_dir / "bwrap"
+        if not bwrap_src.is_file():
+            raise FileNotFoundError(
+                f"Missing arm64 bwrap binary at {bwrap_src} for Linux arm64 native packaging"
+            )
+        shutil.copy2(bwrap_src, out_rootfs / "usr" / "bin" / "bwrap")
+        os.chmod(out_rootfs / "usr" / "bin" / "bwrap", 0o755)
+        for lib in sorted(native_dir.glob("*.so*")):
+            dst_l = out_rootfs / "usr" / "lib" / lib.name
+            if dst_l.exists() or dst_l.is_symlink():
+                dst_l.unlink()
+            shutil.copy2(lib.resolve(), dst_l)
+            os.chmod(dst_l, 0o755)
+
+
 def build_linux_tauri_binary(arch: str, skip_build: bool) -> Path:
     rust_target = "x86_64-unknown-linux-gnu" if arch == "x86_64" else "aarch64-unknown-linux-gnu"
     host_arch = platform.machine()
@@ -344,6 +403,8 @@ def build_appimage(
             'HERE="$(dirname "$(readlink -f "$0")")"\n'
             'export APPDIR="$HERE"\n'
             'export HAROGIC_BUNDLE_DIR="$HERE/usr/share/harogic-websa"\n'
+            'export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"\n'
+            'export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"\n'
             f'exec "$HERE/usr/bin/{BIN_NAME}" "$@"\n',
             encoding="utf-8",
         )
@@ -438,6 +499,7 @@ def main() -> None:
         if chosen_rootfs is not None and not chosen_rootfs.is_dir():
             raise FileNotFoundError(f"Specified --rootfs-dir does not exist: {chosen_rootfs}")
 
+        oci_tar = build_dir / f"harogic-websa-linux-{oci_arch}.oci.tar"
         if chosen_rootfs is not None:
             print(f"Staging Linux native rootfs from {chosen_rootfs}...", flush=True)
             shutil.copytree(chosen_rootfs, dst_rootfs, symlinks=True)
@@ -458,6 +520,9 @@ def main() -> None:
                 shutil.copy2(patched_websad, dst_rootfs / "app" / "websad")
                 os.chmod(dst_rootfs / "app" / "websad", 0o755)
             strip_elf(dst_rootfs / "providers" / "onair" / "bin" / "onair-server", shared=False)
+        elif oci_tar.is_file() and (arch == "x86_64" or (build_dir / "linux-arm64" / "native" / "bwrap").is_file()):
+            print(f"Staging slim Linux {arch} native rootfs from {oci_tar}...", flush=True)
+            _assemble_native_rootfs_from_oci(oci_tar, dst_rootfs, arch, build_dir)
         elif arch == "x86_64":
             htra_sdk = resolve_htra_sdk(
                 "linux",
@@ -530,9 +595,9 @@ def main() -> None:
         copy_legal_bundle(stage_dir)
 
         (stage_dir / "README.txt").write_text(
-            f"Harogic WebSA v{version} - Linux {arch} (MicroVM Zero-Copy SHM + Tauri Desktop)\n"
+            f"Harogic WebSA v{version} - Linux {arch} (gvx Zero-Copy SHM + Tauri Desktop)\n"
             "===============================================================================\n\n"
-            "Sandboxed MicroVM Zero-Copy SHM Desktop Application\n"
+            "Sandboxed gvx (gVisor) Zero-Copy SHM Desktop Application\n"
             "  - Signal recordings and presets are bind-mounted directly to your host at:\n"
             "      ~/Harogic-WebSA/Recordings  (override with --recordings-dir or WEBSA_RECORDING_DIR)\n"
             f"  - Source repository: {github_url}\n\n"

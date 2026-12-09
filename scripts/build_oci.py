@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build minimal, slimmed distroless linux/{amd64,arm64} OCI images for the MicroVM runtime.
+"""Build minimal, slimmed distroless linux/{amd64,arm64} OCI images for the gvx (gVisor) runtime.
 
 Features:
   - Zero hardcoded machine paths (auto-resolves harogic-websa and vendor HTRA SDK)
@@ -13,6 +13,8 @@ Features:
 from __future__ import annotations
 
 import argparse
+import collections
+import hashlib
 import os
 import shutil
 import stat
@@ -102,6 +104,42 @@ def _build_native_bridge_amd64(build_dir: Path) -> tuple[Path, Path]:
         )
         strip_elf(shim, shared=True)
     return ep, shim
+
+
+def _build_mkl_fftw_shim_amd64(build_dir: Path) -> Optional[Path]:
+    """Build AVX2/FMA FFTW3-backed libmkl.so shim (~15 KiB) replacing 47 MiB Intel MKL + libiomp5."""
+    src = REPO_ROOT / "usb-bridge" / "mkl_fftw_shim.c"
+    if not src.is_file():
+        return None
+    out = build_dir / "linux-amd64" / "libmkl.so"
+    dec_lib = build_dir / "linux-amd64" / "decoders" / "lib"
+    fftw_core = dec_lib / "libfftw3f.so.3"
+    newest_dep = max([src.stat().st_mtime] + ([fftw_core.stat().st_mtime] if fftw_core.is_file() else []))
+    if out.is_file() and out.stat().st_mtime >= newest_dep:
+        return out
+    cc = shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        return out if out.is_file() else None
+    out.parent.mkdir(parents=True, exist_ok=True)
+    link_args = [str(fftw_core), "-lpthread"] if fftw_core.is_file() else ["-lfftw3f", "-lpthread"]
+    run(
+        [
+            cc,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-shared",
+            "-fPIC",
+            "-Wl,-soname,libmkl.so",
+            str(src),
+            *link_args,
+            "-o",
+            str(out),
+        ]
+    )
+    strip_elf(out, shared=True)
+    os.chmod(out, 0o755)
+    return out
 
 
 def _pack_root_dir_to_oci(root_dir: Path, arch: str, out_tar: Path) -> dict:
@@ -251,8 +289,163 @@ def _extract_existing_oci_layer(existing_oci: Path, dst_root: Path) -> None:
             run(["tar", "-xf", str(layer_raw), "-C", str(dst_root)])
 
 
+def _elf_dynamic_info(path: Path) -> Optional[tuple[list[str], Optional[str], list[str]]]:
+    """Return (needed, soname, rpaths) for an ELF file, or None if not ELF."""
+    try:
+        with path.open("rb") as f:
+            if f.read(4) != b"\x7fELF":
+                return None
+    except OSError:
+        return None
+    res = subprocess.run(["readelf", "-d", "-W", str(path)], capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    needed: list[str] = []
+    soname: Optional[str] = None
+    rpaths: list[str] = []
+    for line in res.stdout.splitlines():
+        if "(NEEDED)" in line and "[" in line:
+            needed.append(line.split("[", 1)[1].split("]", 1)[0])
+        elif "(SONAME)" in line and "[" in line:
+            soname = line.split("[", 1)[1].split("]", 1)[0]
+        elif ("(RPATH)" in line or "(RUNPATH)" in line) and "[" in line:
+            for item in line.split("[", 1)[1].split("]", 1)[0].split(":"):
+                if item:
+                    rpaths.append(item)
+    return needed, soname, rpaths
+
+
+def _dedup_identical_files(directory: Path) -> None:
+    """Replace byte-identical regular files in a license directory with relative symlinks."""
+    if not directory.is_dir():
+        return
+    seen: dict[str, Path] = {}
+    for p in sorted(directory.rglob("*")):
+        if not p.is_file() or p.is_symlink() or p.stat().st_size < 4096:
+            continue
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        first = seen.get(digest)
+        if first is None:
+            seen[digest] = p
+        else:
+            rel_target = os.path.relpath(first, p.parent)
+            p.unlink()
+            p.symlink_to(rel_target)
+
+
+def _strip_all_elfs(root_dir: Path) -> None:
+    """Strip debug/unneeded symbols from every ELF executable and shared library."""
+    for dp, _, fns in os.walk(root_dir, followlinks=False):
+        for fn in fns:
+            p = Path(dp) / fn
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                with p.open("rb") as f:
+                    if f.read(4) != b"\x7fELF":
+                        continue
+            except OSError:
+                continue
+            is_shared = ".so" in fn or fn.endswith(".so")
+            # Do not strip ld-linux dynamic loader (glibc requires its symbols for dlopen/gdb)
+            if fn.startswith("ld-linux"):
+                continue
+            strip_elf(p, shared=is_shared)
+
+
+def _prune_unreachable_shared_libs(root_dir: Path) -> int:
+    """Remove orphaned .so files not reachable via DT_NEEDED from any root binary or dlopen allowlist."""
+    elfs: dict[str, tuple[list[str], Optional[str], list[str]]] = {}
+    by_name: dict[str, list[str]] = collections.defaultdict(list)
+    root_resolved = root_dir.resolve()
+
+    for dp, _, fns in os.walk(root_dir, followlinks=False):
+        for fn in fns:
+            p = Path(dp) / fn
+            rel = p.relative_to(root_dir).as_posix()
+            if p.is_symlink():
+                by_name[fn].append(rel)
+                continue
+            if p.is_file():
+                info = _elf_dynamic_info(p)
+                if info is not None:
+                    elfs[rel] = info
+                    by_name[fn].append(rel)
+                    if info[1]:
+                        by_name[info[1]].append(rel)
+
+    def resolve_target(rel_path: str) -> Optional[str]:
+        p = root_dir / rel_path
+        if p.is_symlink():
+            try:
+                rp = p.resolve().relative_to(root_resolved).as_posix()
+                return rp if rp in elfs else None
+            except Exception:
+                return None
+        return rel_path if rel_path in elfs else None
+
+    # Root executables + known runtime dlopen() targets
+    dlopen_allow = {
+        "app/libonnxruntime.so.1.23.2",
+        "app/libwebsa_san90_sdk_session.so",
+        "usr/lib/SoapySDR/modules0.8/libHarogicSupport.so",
+        "usr/lib/harogic/bridge/libusb-1.0.so.0",
+        "usr/lib/libusb-1.0.so.0",
+        "opt/htraapi/lib/x86_64/libmkl.so",
+        "opt/htraapi/lib/x86_64/libhtraapi.so.0",
+        "opt/htraapi/lib/x86_64/libusb-1.0.so.0",
+        "opt/htraapi/lib/aarch64/libarmral.so",
+        "opt/htraapi/lib/aarch64/libhtraapi.so.0",
+        "opt/htraapi/lib/aarch64/libusb-1.0.so.0",
+    }
+    roots: set[str] = set()
+    for rel in elfs:
+        fn = os.path.basename(rel)
+        if (
+            rel in dlopen_allow
+            or fn.startswith(("ld-linux", "libnss_"))
+            or (rel.startswith(("app/", "usr/bin/", "providers/bin/", "providers/onair/bin/")) and ".so" not in fn)
+        ):
+            roots.add(rel)
+
+    reachable: set[str] = set()
+    queue = collections.deque(roots)
+    while queue:
+        cur = queue.popleft()
+        if cur in reachable or cur not in elfs:
+            continue
+        reachable.add(cur)
+        needed = elfs[cur][0]
+        for lib in needed:
+            for cand in by_name.get(lib, ()):
+                tgt = resolve_target(cand)
+                if tgt and tgt not in reachable:
+                    queue.append(tgt)
+
+    removed = 0
+    for rel in sorted(elfs):
+        if rel not in reachable:
+            p = root_dir / rel
+            if p.is_file() and not p.is_symlink():
+                p.unlink()
+                removed += 1
+
+    # Remove symlinks pointing to pruned libraries
+    for dp, _, fns in os.walk(root_dir, followlinks=False):
+        for fn in fns:
+            p = Path(dp) / fn
+            if p.is_symlink():
+                try:
+                    target = p.resolve(strict=True)
+                    if not target.exists():
+                        p.unlink()
+                except FileNotFoundError:
+                    p.unlink()
+    return removed
+
+
 def _apply_common_slimming(root_dir: Path, github_url: str, fresh_frontend_dist: Optional[Path] = None) -> None:
-    """Apply consistent slimming, ELF stripping, dedup, and GitHub source link rewrite."""
+    """Apply consistent slimming, dead-asset pruning, ELF stripping, dedup, and ELF GC."""
     frontend_dist = root_dir / "app" / "frontend" / "dist"
     if fresh_frontend_dist and fresh_frontend_dist.is_dir():
         if frontend_dist.exists():
@@ -260,6 +453,19 @@ def _apply_common_slimming(root_dir: Path, github_url: str, fresh_frontend_dist:
         shutil.copytree(fresh_frontend_dist, frontend_dist, symlinks=True)
     if frontend_dist.is_dir():
         rewrite_frontend_source_links(frontend_dist, github_url)
+        # Remove dead/duplicate frontend assets never requested by the browser UI:
+        #   - models/dfn/DeepFilterNet3_onnx.tar.gz (7.61 MiB, already embedded inside websad via include_bytes!)
+        #   - dfn/df_bg.wasm + df.js (8.19 MiB, unused browser diagnostics)
+        #   - dsp.wasm (2.74 MiB, zero references in frontend/backend)
+        for dead_dir in (frontend_dist / "models" / "dfn", frontend_dist / "dfn"):
+            if dead_dir.is_dir():
+                shutil.rmtree(dead_dir)
+        dead_models = frontend_dist / "models"
+        if dead_models.is_dir() and not any(dead_models.iterdir()):
+            dead_models.rmdir()
+        dead_wasm = frontend_dist / "dsp.wasm"
+        if dead_wasm.is_file():
+            dead_wasm.unlink()
 
     # Remove excluded source tarballs anywhere in share/
     for share_dir in (root_dir / "providers" / "share", root_dir / "app" / "frontend" / "dist" / "legal"):
@@ -272,14 +478,31 @@ def _apply_common_slimming(root_dir: Path, github_url: str, fresh_frontend_dist:
     onair_notices = DEFAULT_BUILD_DIR / "onair-notices"
     if onair_notices.is_dir() and (root_dir / "providers" / "onair").is_dir():
         shutil.copytree(onair_notices, root_dir / "providers" / "onair", dirs_exist_ok=True)
+    # Remove unused OnAir browser UI (websad runs onair-server headless over WS/HTTP API only)
+    onair_web = root_dir / "providers" / "onair" / "web"
+    if onair_web.is_dir():
+        shutil.rmtree(onair_web)
+    _dedup_identical_files(root_dir / "providers" / "onair" / "licenses")
 
     # Include desktop project Apache-2.0 LICENSE and third-party notices inside /app/licenses
     copy_legal_bundle(root_dir / "app" / "licenses")
 
-    # Strip unstripped binaries/libs safely
-    strip_elf(root_dir / "providers" / "onair" / "bin" / "onair-server", shared=False)
-    for arch_sub in ("aarch64", "x86_64"):
-        strip_elf(root_dir / "opt" / "htraapi" / "lib" / arch_sub / "libhtraapi.so.0", shared=True)
+    # Remove unused SoapyRemote client module (container runs SoapySDRServer + libHarogicSupport only)
+    # and unused HTRA Demod plugin (never called by san90_shim or SoapyHarogic)
+    for unused in (
+        root_dir / "usr" / "lib" / "SoapySDR" / "modules0.8" / "libremoteSupport.so",
+        root_dir / "opt" / "htraapi" / "lib" / "x86_64" / "libDigitalSigDemod.so",
+        root_dir / "opt" / "htraapi" / "lib" / "aarch64" / "libDigitalSigDemod.so",
+    ):
+        if unused.is_file() or unused.is_symlink():
+            unused.unlink()
+
+    # Deduplicate SoapySDRServer when present in both /providers/bin and /usr/bin
+    prov_soapy = root_dir / "providers" / "bin" / "SoapySDRServer"
+    usr_soapy = root_dir / "usr" / "bin" / "SoapySDRServer"
+    if prov_soapy.is_file() and usr_soapy.is_file() and not usr_soapy.is_symlink():
+        usr_soapy.unlink()
+        usr_soapy.symlink_to("../../providers/bin/SoapySDRServer")
 
     # Deduplicate onair shared libraries already present in /usr/lib
     onair_lib = root_dir / "providers" / "onair" / "lib"
@@ -296,6 +519,97 @@ def _apply_common_slimming(root_dir: Path, github_url: str, fresh_frontend_dist:
             cand = onair_lib / dup
             if (cand.is_file() or cand.is_symlink()) and (usr_lib / dup).exists():
                 cand.unlink()
+
+    # Strip all ELF binaries and shared libraries, then prune unreachable shared libraries
+    _strip_all_elfs(root_dir)
+    pruned = _prune_unreachable_shared_libs(root_dir)
+    if pruned:
+        print(f"Pruned {pruned} unreachable shared libraries via ELF DT_NEEDED GC", flush=True)
+
+
+def _overlay_slim_companions(stage: Path, arch: str, build_dir: Path) -> None:
+    """Overlay slimmed companion binaries/libs (onair-server, unified ffmpeg, clean libopus, slim gnss-sdr)."""
+    arch_dir = build_dir / f"linux-{arch}"
+    usr_lib = stage / "usr" / "lib"
+    usr_lib.mkdir(parents=True, exist_ok=True)
+
+    # 1. Slim headless onair-server (removes libhamlib / libhackrf / FFmpeg / Whisper bloat)
+    slim_onair = arch_dir / "onair-server"
+    if slim_onair.is_file():
+        dst = stage / "providers" / "onair" / "bin" / "onair-server"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(slim_onair, dst)
+        os.chmod(dst, 0o755)
+        link = stage / "providers" / "bin" / "onair-server"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to("../onair/bin/onair-server")
+
+    # 2. Clean libopus.so.0 (without DRED/OSCE neural PLC weights: ~300 KiB vs ~4 MiB)
+    #    and AVX2+FMA+OpenMP libfftw3f.so.3 / libfftw3f_omp.so.3 when staged
+    dec_lib_dir = arch_dir / "decoders" / "lib"
+    slim_opus = dec_lib_dir / "libopus.so.0"
+    if slim_opus.is_file():
+        for old in list(usr_lib.glob("libopus.so*")):
+            if old.is_file() or old.is_symlink():
+                old.unlink()
+        shutil.copy2(slim_opus, usr_lib / "libopus.so.0")
+        os.chmod(usr_lib / "libopus.so.0", 0o755)
+    fftw_src = dec_lib_dir / "libfftw3f.so.3"
+    if fftw_src.is_file():
+        for old in list(usr_lib.glob("libfftw3f.so*")):
+            if old.is_file() or old.is_symlink():
+                old.unlink()
+        shutil.copy2(fftw_src, usr_lib / "libfftw3f.so.3")
+        os.chmod(usr_lib / "libfftw3f.so.3", 0o755)
+    wisdom_src = arch_dir / "decoders" / "etc" / "fftw" / "wisdomf"
+    if wisdom_src.is_file():
+        wisdom_dst = stage / "etc" / "fftw" / "wisdomf"
+        wisdom_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(wisdom_src, wisdom_dst)
+
+    # 3. Unified slim websa-dtmb-ffmpeg (includes libopus so standalone ffmpeg is a symlink)
+    slim_ffmpeg = arch_dir / "decoders" / "bin" / "websa-dtmb-ffmpeg"
+    if slim_ffmpeg.is_file():
+        dst = stage / "providers" / "bin" / "websa-dtmb-ffmpeg"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(slim_ffmpeg, dst)
+        os.chmod(dst, 0o755)
+        # Check if unified binary links libopus.so.0; if so, replace duplicate ffmpeg with symlink
+        dyn = _elf_dynamic_info(dst)
+        if dyn and any("libopus.so" in lib for lib in dyn[0]):
+            for ff_path, rel_tgt in (
+                (stage / "providers" / "bin" / "ffmpeg", "websa-dtmb-ffmpeg"),
+                (stage / "usr" / "bin" / "ffmpeg", "../../providers/bin/websa-dtmb-ffmpeg"),
+            ):
+                if ff_path.parent.is_dir():
+                    if ff_path.exists() or ff_path.is_symlink():
+                        ff_path.unlink()
+                    ff_path.symlink_to(rel_tgt)
+
+    # 4. Slim gnss-sdr + clean libmatio (without HDF5/UHD/Python/OsmoSDR/IIO/PCAP)
+    slim_gnss = arch_dir / "gnss" / "bin" / "gnss-sdr"
+    if slim_gnss.is_file():
+        dst = stage / "providers" / "bin" / "gnss-sdr"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(slim_gnss, dst)
+        os.chmod(dst, 0o755)
+    gnss_lib_dir = arch_dir / "gnss" / "lib"
+    if gnss_lib_dir.is_dir():
+        if any(gnss_lib_dir.glob("libmatio.so*")):
+            for old in list(usr_lib.glob("libmatio.so*")):
+                if old.is_file() or old.is_symlink():
+                    old.unlink()
+        for lib in sorted(gnss_lib_dir.glob("*.so*")):
+            dst_l = usr_lib / lib.name
+            if dst_l.exists() or dst_l.is_symlink():
+                dst_l.unlink()
+            if lib.is_file() and not lib.is_symlink():
+                shutil.copy2(lib, dst_l)
+                os.chmod(dst_l, 0o755)
+            elif lib.is_symlink():
+                dst_l.symlink_to(os.readlink(lib))
 
 
 def build_oci_image(
@@ -361,11 +675,26 @@ def build_oci_image(
                 shutil.copy2(shim, stage / "usr" / "lib" / "harogic" / "bridge" / "libusb-1.0.so.0")
                 os.chmod(stage / "usr" / "lib" / "harogic" / "bridge" / "libusb-1.0.so.0", 0o755)
 
-            # Always overlay freshly built amd64 websad, SoapyHarogic, SoapySDRServer, and USB shim
+            # Always overlay freshly built amd64 websad, SoapyHarogic, SoapySDRServer, USB shim, and slim companions
+            _overlay_slim_companions(stage, "amd64", build_dir)
+            mkl_shim = _build_mkl_fftw_shim_amd64(build_dir)
+            if mkl_shim and mkl_shim.is_file():
+                sdk_x64 = stage / "opt" / "htraapi" / "lib" / "x86_64"
+                sdk_x64.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mkl_shim, sdk_x64 / "libmkl.so")
+                os.chmod(sdk_x64 / "libmkl.so", 0o755)
+                iomp = sdk_x64 / "libiomp5.so"
+                if iomp.is_file() or iomp.is_symlink():
+                    iomp.unlink()
+
             patched_websad_amd64 = build_dir / "linux-amd64" / "websad"
             if patched_websad_amd64.is_file():
                 shutil.copy2(patched_websad_amd64, stage / "app" / "websad")
                 os.chmod(stage / "app" / "websad", 0o755)
+            patched_san90_amd64 = build_dir / "linux-amd64" / "libwebsa_san90_sdk_session.so"
+            if patched_san90_amd64.is_file():
+                shutil.copy2(patched_san90_amd64, stage / "app" / "libwebsa_san90_sdk_session.so")
+                os.chmod(stage / "app" / "libwebsa_san90_sdk_session.so", 0o755)
             patched_harogic_amd64 = build_dir / "linux-amd64" / "libHarogicSupport.so"
             if patched_harogic_amd64.is_file():
                 soapy_dst = stage / "usr" / "lib" / "SoapySDR" / "modules0.8" / "libHarogicSupport.so"
@@ -495,10 +824,15 @@ def build_oci_image(
                     "Pass --arm64-ext4 or supply a prebuilt build/harogic-websa-linux-arm64.oci.tar."
                 )
 
+            _overlay_slim_companions(stage, "arm64", build_dir)
             patched_websad_arm64 = build_dir / "linux-arm64" / "websad"
             if patched_websad_arm64.is_file():
                 shutil.copy2(patched_websad_arm64, stage / "app" / "websad")
                 os.chmod(stage / "app" / "websad", 0o755)
+            patched_san90_arm64 = build_dir / "linux-arm64" / "libwebsa_san90_sdk_session.so"
+            if patched_san90_arm64.is_file():
+                shutil.copy2(patched_san90_arm64, stage / "app" / "libwebsa_san90_sdk_session.so")
+                os.chmod(stage / "app" / "libwebsa_san90_sdk_session.so", 0o755)
             patched_soapy_server = build_dir / "linux-arm64" / "SoapySDRServer"
             if patched_soapy_server.is_file():
                 (stage / "providers" / "bin").mkdir(parents=True, exist_ok=True)

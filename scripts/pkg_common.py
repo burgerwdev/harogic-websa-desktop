@@ -97,7 +97,7 @@ def detect_websa_version(
                 return data["version"]
         except Exception:
             pass
-    return "1.12.34"
+    return "1.12.35"
 
 
 def is_excluded_source_file(filename: str) -> bool:
@@ -169,7 +169,7 @@ def strip_elf(path: Path, shared: bool = False) -> None:
     strip_bin = shutil.which("llvm-strip") or shutil.which("strip")
     if not strip_bin:
         return
-    flag = "--strip-debug" if shared else "--strip-all"
+    flag = "--strip-unneeded" if shared else "--strip-all"
     subprocess.run([strip_bin, flag, str(path)], check=False)
 
 
@@ -401,7 +401,7 @@ def write_corresponding_sources(
         f"  - harogic-websa:         {websa_github_url} (commit: {websa_rev})",
         "",
         "Patched / Bundled Upstream Open-Source Components:",
-        f"  - MicroVM runtime (z.gfire.dev/gvx): {vm_ver} (Apache-2.0)",
+        f"  - gvx runtime (z.gfire.dev/gvx, gVisor-based): {vm_ver} (Apache-2.0)",
         f"      Source:  https://z.gfire.dev/gvx (Go module z.gfire.dev/gvx@{vm_ver})",
         "      Patches: patches/vm-vdso-and-hvf-vtimer.patch, patches/vm-udp-auto-publish.patch",
         "  - SoapyRemote (SoapySDRServer): 0.5.2 (BSL-1.0)",
@@ -412,12 +412,16 @@ def write_corresponding_sources(
         "      Patches: harogic-websa/tools/soapy-htra-stream-format.patch",
         "  - libusb: 1.0.30 (LGPL-2.1-or-later)",
         "      Source:  https://github.com/libusb/libusb/releases/tag/v1.0.30",
-        "  - OnAir / websa-dtmb: 2da80af5597927d83d99fd832901cd51bf38dfb4 (GPL-3.0-or-later, standalone process)",
-        "      Source:  https://github.com/onair-sdr/onair",
-        "      Patches: harogic-websa/tools/companions/dtmb/*.patch, patches/onair-dtmb-arm64-neon.patch",
+        "  - OnAir / websa-dtmb: v3.3.0 / 2da80af5597927d83d99fd832901cd51bf38dfb4 (GPL-3.0-or-later, standalone process)",
+        "      Source:  https://github.com/adswill/OnAir/releases/tag/v3.3.0 and https://github.com/onair-sdr/onair",
+        "      Patches: scripts/build_slim_onair.py, harogic-websa/tools/companions/dtmb/*.patch, patches/onair-dtmb-arm64-neon.patch",
         "  - FFmpeg (websa-dtmb-ffmpeg): 7.1.2 + AVS+/DRA + x264 (GPL-2.0-or-later, standalone process)",
         "      Source:  https://ffmpeg.org/releases/ffmpeg-7.1.2.tar.xz",
         "      Patches: harogic-websa/tools/companions/dtmb/player-threads.patch, AVS+/DRA patch",
+        "  - FFTW: 3.3.10 (GPL-2.0-or-later, AVX2/FMA FFT backend for Linux x86_64 via usb-bridge/mkl_fftw_shim.c)",
+        "      Source:  https://www.fftw.org/fftw-3.3.10.tar.gz",
+        "  - Opus: 1.5.2 (BSD-3-Clause, built without DRED/OSCE neural weights)",
+        "      Source:  https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz",
         "  - gnss-sdr: (GPL-3.0-or-later, standalone process) https://github.com/gnss-sdr/gnss-sdr",
         "  - multimon-ng: (GPL-2.0-or-later, standalone process) https://github.com/EliasOenal/multimon-ng",
         "  - rtl_433: (GPL-2.0-or-later, standalone process) https://github.com/merbanan/rtl_433",
@@ -427,7 +431,7 @@ def write_corresponding_sources(
         "",
         "Proprietary Vendor Runtime (Redistributed in official releases with vendor permission;",
         "NOT included in the Git source repositories):",
-        "  - HAROGIC HTRA SDK (libhtraapi / libDigitalSigDemod / Intel MKL runtime)",
+        "  - HAROGIC HTRA SDK (libhtraapi / libDigitalSigDemod)",
         "      Official downloads: https://www.harogic.com/linux-sdk/ and https://www.harogic.com/windows-sdk/",
         "",
         "See LICENSE, THIRD_PARTY_NOTICES.md, and LICENSES/ inside each release package for full license texts.",
@@ -454,7 +458,7 @@ def _vm_patch_files() -> list[Path]:
 
 
 def ensure_patched_vm_workspace(cache_dir: Optional[Path] = None) -> tuple[Path, str]:
-    """Prepare a reproducible patched copy of the MicroVM runtime module and a Go workspace.
+    """Prepare a reproducible patched copy of the gvx runtime module and a Go workspace.
 
     Applies all patches/vm-*.patch files onto a writable copy of the cached
     Go module and writes a go.work file linking vm-ext with the patched module
@@ -493,7 +497,7 @@ def ensure_patched_vm_workspace(cache_dir: Optional[Path] = None) -> tuple[Path,
     if not orig_mod.is_dir():
         run(["go", "mod", "download", f"z.gfire.dev/gvx@{mod_ver}"], cwd=REPO_ROOT / "vm-ext")
     if not orig_mod.is_dir():
-        raise FileNotFoundError(f"Cached MicroVM runtime module not found at {orig_mod}")
+        raise FileNotFoundError(f"Cached gvx runtime module not found at {orig_mod}")
 
     if src_dir.exists():
         # Make read-only module files writable before removal.
@@ -515,7 +519,7 @@ def ensure_patched_vm_workspace(cache_dir: Optional[Path] = None) -> tuple[Path,
                 os.chmod(fp, 0o644)
 
     for pf in patches:
-        print(f"Applying MicroVM patch: {pf.name}", flush=True)
+        print(f"Applying gvx patch: {pf.name}", flush=True)
         with pf.open("rb") as fobj:
             subprocess.run(
                 ["patch", "--batch", "-d", str(src_dir), "-p1"],
@@ -538,7 +542,7 @@ def build_websa_vm(
     rebuild: bool = False,
     cache_dir: Optional[Path] = None,
 ) -> Path:
-    """Build vm-ext (websa-vm) against the patched MicroVM workspace."""
+    """Build vm-ext (websa-vm) against the patched gvx workspace."""
     go_work, patch_fp = ensure_patched_vm_workspace(cache_dir=cache_dir)
 
     h = hashlib.sha256()

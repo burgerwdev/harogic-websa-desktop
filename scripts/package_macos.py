@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build, assemble, ad-hoc sign, and archive Harogic WebSA for macOS Apple Silicon (arm64).
 
-Architecture: Apple Hypervisor.framework MicroVM (zero-copy USB SHM) + Rust Tauri v2 Desktop App.
+Architecture: Apple Hypervisor.framework gvx (gVisor) sandbox (zero-copy USB SHM) + Rust Tauri v2 Desktop App.
 Works both natively on Apple Silicon macOS and via cross-compilation on Linux using
 clang + ld64.lld + MacOSX15.5.sdk + rcodesign (auto-fetched if not present).
 """
@@ -190,7 +190,7 @@ def sign_app_bundle(app_dir: Path, entitlements: Path, cache_dir: Path, rcodesig
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Package Harogic WebSA macOS Apple Silicon (HVF MicroVM + Tauri).")
+    parser = argparse.ArgumentParser(description="Package Harogic WebSA macOS Apple Silicon (HVF gvx + Tauri).")
     parser.add_argument("--websa-dir", default=os.environ.get("WEBSA_DIR", ""))
     parser.add_argument("--websa-repo", default=os.environ.get("WEBSA_REPO", DEFAULT_WEBSA_REPO))
     parser.add_argument("--websa-ref", default=os.environ.get("WEBSA_REF", ""))
@@ -280,9 +280,9 @@ def main() -> None:
     copy_legal_bundle(stage_dir)
 
     (stage_dir / "README.txt").write_text(
-        f"Harogic WebSA v{version} - macOS Apple Silicon (HVF MicroVM + Tauri)\n"
+        f"Harogic WebSA v{version} - macOS Apple Silicon (HVF gvx + Tauri)\n"
         "===================================================================\n\n"
-        "Zero-Dependency Desktop Application (Rust Tauri + HVF MicroVM + Zero-Copy USB SHM)\n"
+        "Zero-Dependency Desktop Application (Rust Tauri + HVF gvx / gVisor + Zero-Copy USB SHM)\n"
         "  - Double-click \"Harogic WebSA.app\" (or drag it into /Applications).\n"
         "  - No Terminal window, no .command script, no Docker Desktop, no Homebrew required.\n"
         "  - Signal recordings and presets are persisted directly on your Mac at:\n"
@@ -302,7 +302,7 @@ def main() -> None:
     digest = write_sha256(out_zip)
 
     sz_mib = out_zip.stat().st_size / 1048576
-    print(f"\nDONE! Built macOS Apple Silicon (HVF MicroVM + Tauri) release:")
+    print(f"\nDONE! Built macOS Apple Silicon (HVF gvx + Tauri) release:")
     print(f"  App:    {app_dir}")
     print(f"  Zip:    {out_zip} ({sz_mib:.1f} MiB)")
     print(f"  SHA256: {digest}")

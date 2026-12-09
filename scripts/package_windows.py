@@ -2,7 +2,7 @@
 """Package Harogic WebSA for Windows (amd64 and arm64).
 
 Backends:
-  - vm     (default):  WHPX MicroVM sandbox (websa-vm.exe + harogic-usb-proxy.exe + libusb-1.0.dll +
+  - vm     (default):  WHPX gvx (gVisor) sandbox (websa-vm.exe + harogic-usb-proxy.exe + libusb-1.0.dll +
                        slimmed Linux OCI image) + Tauri v2 WebView2 desktop app.
   - native (optional): Native Windows websad.exe + Windows HAROGIC HTRA SDK DLLs +
                        Rust Tauri v2 WebView2 desktop app.
@@ -166,7 +166,7 @@ def main() -> None:
                 "Note: Upstream harogic-websa's backend/src currently uses Linux-specific syscalls "
                 "(std::os::unix::*, libc::prctl, sched_setaffinity) and cannot compile natively for Windows yet.\n"
                 "Options:\n"
-                "  1. Build Windows using the WHPX MicroVM backend (works today with full 60/60 decoders):\n"
+                "  1. Build Windows using the WHPX gvx sandbox backend (works today with full 60/60 decoders):\n"
                 f"       make windows-{arch} WIN_BACKEND=vm\n"
                 "  2. Or provide a Windows-ported websad.exe via:\n"
                 f"       make windows-{arch} WINDOWS_WEBSAD_BIN=/path/to/websad.exe"
@@ -252,7 +252,7 @@ def main() -> None:
         copy_legal_bundle(stage_dir)
 
         (stage_dir / "README.txt").write_text(
-            f"Harogic WebSA v{version} - Windows {arch} (WHPX MicroVM Edition)\n"
+            f"Harogic WebSA v{version} - Windows {arch} (WHPX gvx Edition)\n"
             "================================================================\n\n"
             f"Launcher: {launcher_note}\n"
             "  - Includes websa-vm.exe, harogic-usb-proxy.exe, official libusb-1.0.dll, and slimmed OCI image.\n"

@@ -77,17 +77,17 @@ export PKG_CONFIG_LIBDIR="$TMP_X264/usr/lib/aarch64-linux-gnu/pkgconfig"
   --cc="$CROSS_CC" \
   --cxx="$CROSS_CXX" \
   --ar=llvm-ar --ranlib=llvm-ranlib --strip=llvm-strip --pkg-config=pkg-config \
-  --extra-cflags="-fsigned-char -I$TMP_X264/usr/include" \
-  --extra-ldflags="-L$TMP_X264/usr/lib/aarch64-linux-gnu" \
+  --extra-cflags="-Os -fsigned-char -ffunction-sections -fdata-sections -I$TMP_X264/usr/include" \
+  --extra-ldflags="-L$TMP_X264/usr/lib/aarch64-linux-gnu -Wl,--gc-sections" \
   --disable-everything --disable-doc --disable-debug --disable-avdevice --disable-network --disable-autodetect \
-  --enable-gpl --enable-libx264 \
-  --enable-decoder=cavs,dra,libdra,mp3float,mp2float,aac,aac_latm,ac3,eac3,h264,hevc,mpeg2video,rawvideo \
-  --enable-parser=cavsvideo,mpegaudio,aac,aac_latm,ac3,h264,hevc,mpegvideo \
-  --enable-demuxer=mpegts,rawvideo \
-  --enable-encoder=libx264,aac \
-  --enable-muxer=mp4,mpegts \
+  --enable-gpl --enable-libx264 --enable-small \
+  --enable-decoder=cavs,dra,libdra,mp3float,mp2float,aac,aac_latm,ac3,eac3,h264,hevc,mpeg2video,rawvideo,opus,pcm_f32le \
+  --enable-parser=cavsvideo,mpegaudio,aac,aac_latm,ac3,h264,hevc,mpegvideo,opus \
+  --enable-demuxer=mpegts,rawvideo,ogg,pcm_f32le \
+  --enable-encoder=libx264,aac,pcm_f32le \
+  --enable-muxer=mp4,mpegts,opus,ogg,pcm_f32le \
   --enable-protocol=file,pipe \
-  --enable-filter=aresample,scale,format,fps,yadif \
+  --enable-filter=aresample,scale,format,fps,yadif,apad,atrim,aformat,anull \
   --extra-version=websa-dtmb-avsplus1
 
 cat >> Makefile <<'EOF'

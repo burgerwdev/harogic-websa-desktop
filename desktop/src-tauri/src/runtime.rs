@@ -426,28 +426,35 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn http_check_ready(port: u16) -> bool {
+fn http_check_ready(port: u16) -> Result<(), String> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(350)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350))
+        .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+    // Probe lock-free `GET /` (index.html) rather than `/api/state`, which acquires
+    // `app.state.lock()` and can stall >1.5s while the SAN-90 opens or completes its
+    // first sweep inside gvx systrap.
     let req = format!(
-        "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write GET /: {e}"))?;
     let mut buf = [0u8; 256];
-    let Ok(n) = stream.read(&mut buf) else {
-        return false;
-    };
+    let n = stream
+        .read(&mut buf)
+        .map_err(|e| format!("read GET /: {e}"))?;
     if n == 0 {
-        return false;
+        return Err("EOF before HTTP response headers".into());
     }
     let header = String::from_utf8_lossy(&buf[..n]);
-    header.starts_with("HTTP/1.1 200") || header.starts_with("HTTP/1.0 200")
+    if header.starts_with("HTTP/1.1 200") || header.starts_with("HTTP/1.0 200") {
+        Ok(())
+    } else {
+        let first_line = header.lines().next().unwrap_or("<empty>").trim();
+        Err(format!("unexpected HTTP status: {first_line}"))
+    }
 }
 
 fn spawn_pipe_logger<R: Read + Send + 'static>(
@@ -482,6 +489,8 @@ fn wait_for_http_ready(
     observer.on_update(state.clone());
 
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_probe_log = Instant::now();
+    let mut last_probe_err = String::new();
     while Instant::now() < deadline {
         if cancelled.load(Ordering::SeqCst) {
             processes.lock().unwrap().shutdown();
@@ -503,30 +512,44 @@ fn wait_for_http_ready(
             }
         }
 
-        if http_check_ready(port) {
-            let elapsed = t0.elapsed().as_secs_f64();
-            let url = format!("http://127.0.0.1:{port}/");
-            observer.on_log(format!("Harogic WebSA ready in {elapsed:.2}s -> {url}"));
+        match http_check_ready(port) {
+            Ok(()) => {
+                let elapsed = t0.elapsed().as_secs_f64();
+                let url = format!("http://127.0.0.1:{port}/");
+                observer.on_log(format!("Harogic WebSA ready in {elapsed:.2}s -> {url}"));
 
-            state.step = "ready".into();
-            state.percent = 100;
-            observer.on_update(state.clone());
+                state.step = "ready".into();
+                state.percent = 100;
+                observer.on_update(state.clone());
 
-            return Ok(BootSuccess {
-                url,
-                port,
-                data_dir,
-                recordings_dir,
-            });
+                return Ok(BootSuccess {
+                    url,
+                    port,
+                    data_dir,
+                    recordings_dir,
+                });
+            }
+            Err(err) => {
+                last_probe_err = err;
+                if last_probe_log.elapsed() >= Duration::from_secs(5) {
+                    observer.on_log(format!("Still waiting for HTTP readiness: {last_probe_err}"));
+                    last_probe_log = Instant::now();
+                }
+            }
         }
 
         std::thread::sleep(Duration::from_millis(120));
     }
 
     processes.lock().unwrap().shutdown();
+    let detail = if last_probe_err.is_empty() {
+        "Timed out waiting for WebSA engine to respond on localhost".to_string()
+    } else {
+        format!("Timed out waiting for WebSA engine to respond on localhost ({last_probe_err})")
+    };
     Err(RuntimeError::new(
         "waiting_http",
-        "Timed out waiting for WebSA engine to respond on localhost",
+        detail,
         "Inspect the runtime logs below and retry startup.",
     ))
 }
@@ -1042,7 +1065,7 @@ pub fn boot_runtime(
         BackendKind::Vm => {}
     }
 
-    // MicroVM Backend: verify entitlements/binaries
+    // gvx Backend: verify entitlements/binaries
     state.step = "entitlement".into();
     state.percent = 28;
     observer.on_update(state.clone());
@@ -1233,7 +1256,7 @@ pub fn boot_runtime(
         }
     }
 
-    // Boot MicroVM sandbox with explicit host bind volume for recordings!
+    // Boot gvx sandbox with explicit host bind volume for recordings!
     state.step = "sandbox".into();
     state.percent = 68;
     observer.on_update(state.clone());
@@ -1350,22 +1373,97 @@ pub fn boot_runtime(
         recordings_dir.display()
     ));
 
-    let mut vm_child = vm_cmd.spawn().map_err(|e| {
-        processes.lock().unwrap().shutdown();
-        RuntimeError::new(
-            "sandbox",
-            format!("Failed to launch MicroVM sandbox: {e}"),
-            "On Apple Silicon macOS, verify Hypervisor.framework access and Gatekeeper permissions.",
-        )
-    })?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // Ensure websa-vm receives SIGTERM if the desktop process is killed via SIGINT/SIGTERM/SIGKILL.
+        unsafe {
+            vm_cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), std::io::Error>>(1);
+        let cancel_watch = cancelled.clone();
+        let procs_watch = processes.clone();
+        let obs_watch = observer.clone();
+        std::thread::Builder::new()
+            .name("gvx-parent-guard".into())
+            .spawn(move || {
+                match vm_cmd.spawn() {
+                    Ok(mut vm_child) => {
+                        if let Some(out) = vm_child.stdout.take() {
+                            spawn_pipe_logger(out, "[vm] ", obs_watch.clone());
+                        }
+                        if let Some(err) = vm_child.stderr.take() {
+                            spawn_pipe_logger(err, "[vm] ", obs_watch);
+                        }
+                        procs_watch.lock().unwrap().main_proc = Some(vm_child);
+                        let _ = tx.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                }
+                while !cancel_watch.load(Ordering::SeqCst) {
+                    let still_running = {
+                        let mut guard = procs_watch.lock().unwrap();
+                        if let Some(ref mut proc) = guard.main_proc {
+                            !matches!(proc.try_wait(), Ok(Some(_)))
+                        } else {
+                            false
+                        }
+                    };
+                    if !still_running {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            })
+            .map_err(|e| {
+                processes.lock().unwrap().shutdown();
+                RuntimeError::new(
+                    "sandbox",
+                    format!("Failed to spawn gvx guard thread: {e}"),
+                    "",
+                )
+            })?;
 
-    if let Some(out) = vm_child.stdout.take() {
-        spawn_pipe_logger(out, "[vm] ", observer.clone());
+        rx.recv()
+            .map_err(|e| {
+                processes.lock().unwrap().shutdown();
+                RuntimeError::new("sandbox", format!("gvx guard channel error: {e}"), "")
+            })?
+            .map_err(|e| {
+                processes.lock().unwrap().shutdown();
+                RuntimeError::new(
+                    "sandbox",
+                    format!("Failed to launch gvx sandbox: {e}"),
+                    "Verify bin/websa-vm is executable and inspect the runtime logs below.",
+                )
+            })?;
     }
-    if let Some(err) = vm_child.stderr.take() {
-        spawn_pipe_logger(err, "[vm] ", observer.clone());
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut vm_child = vm_cmd.spawn().map_err(|e| {
+            processes.lock().unwrap().shutdown();
+            RuntimeError::new(
+                "sandbox",
+                format!("Failed to launch gvx sandbox: {e}"),
+                "On Apple Silicon macOS, verify Hypervisor.framework access and Gatekeeper permissions.",
+            )
+        })?;
+
+        if let Some(out) = vm_child.stdout.take() {
+            spawn_pipe_logger(out, "[vm] ", observer.clone());
+        }
+        if let Some(err) = vm_child.stderr.take() {
+            spawn_pipe_logger(err, "[vm] ", observer.clone());
+        }
+        processes.lock().unwrap().main_proc = Some(vm_child);
     }
-    processes.lock().unwrap().main_proc = Some(vm_child);
 
     let hint = if cfg!(target_os = "macos") {
         "Ensure macOS 13+ Apple Silicon Hypervisor.framework is available and quarantine attributes are cleared."

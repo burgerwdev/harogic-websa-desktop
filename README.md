@@ -3,11 +3,11 @@
 **English** | [简体中文](README.zh-CN.md)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x86__64%20%7C%20Windows%20x64-informational.svg)](#platform-support)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x86__64%20%7C%20Linux%20arm64%20%7C%20Windows%20x64-informational.svg)](#platform-support)
 
 Cross-platform desktop application and release packaging for [Harogic WebSA](https://github.com/burgerwdev/harogic-websa) — a real-time RF spectrum analyzer, real-time persistence analyzer (RTA), wideband SDR receiver, and SoapyRemote server for HAROGIC SAN-series USB analyzers.
 
-Built with a native **Tauri v2** desktop shell, self-contained Linux native (`bwrap`) and lightweight MicroVM (`websa-vm` + zero-copy USB SHM) runtimes, and full out-of-the-box digital/broadcast decoder support.
+Built with a native **Tauri v2** desktop shell, self-contained Linux native (`bwrap`) and gVisor-based `gvx` sandbox (`websa-vm` + zero-copy USB SHM) runtimes, and full out-of-the-box digital/broadcast decoder support.
 
 ---
 
@@ -32,12 +32,25 @@ Prebuilt packages are published on the [GitHub Releases](https://github.com/burg
 
 | Platform | Runtime Backend | Release Assets | Requirements |
 |---|---|---|---|
-| **macOS (Apple Silicon, arm64)** | Apple HVF MicroVM (`websa-vm`) + zero-copy USB SHM | `Harogic-WebSA-macOS-arm64.zip` | macOS 13+, Apple Silicon (M1–M4) |
+| **macOS (Apple Silicon, arm64)** | Apple HVF `gvx` (gVisor) sandbox (`websa-vm`) + zero-copy USB SHM | `Harogic-WebSA-macOS-arm64.zip` | macOS 13+, Apple Silicon (M1–M4) |
 | **Linux (x86_64) — Native** *(recommended)* | Host Linux kernel + `bwrap` read-only rootfs | `Harogic-WebSA-Linux-x86_64.AppImage`<br>`Harogic-WebSA-Linux-x86_64.tar.zst` | x86_64 Linux with unprivileged user namespaces & WebKitGTK 4.1 |
-| **Linux (x86_64) — MicroVM** | Lightweight MicroVM (`websa-vm`) + zero-copy USB SHM | `Harogic-WebSA-Linux-x86_64-vm.AppImage`<br>`Harogic-WebSA-Linux-x86_64-vm.tar.zst` | x86_64 Linux (useful when host namespaces or distro libs differ) |
-| **Windows (x64, amd64)** | Windows WHPX MicroVM (`websa-vm.exe`) + USB bridge | `Harogic-WebSA-Windows-amd64.zip` | Windows 10/11 x64 with **Windows Hypervisor Platform (WHPX)** & WebView2 |
+| **Linux (x86_64) — gvx** | `gvx` (gVisor) sandbox (`websa-vm`) + zero-copy USB SHM | `Harogic-WebSA-Linux-x86_64-vm.AppImage`<br>`Harogic-WebSA-Linux-x86_64-vm.tar.zst` | x86_64 Linux (useful when host namespaces or distro libs differ) |
+| **Linux (ARM64, aarch64) — Native** *(recommended)* | Host Linux kernel + `bwrap` read-only rootfs | `Harogic-WebSA-Linux-arm64.AppImage`<br>`Harogic-WebSA-Linux-arm64.tar.zst` | ARM64 Linux (e.g., Raspberry Pi 5, Jetson, ARM laptops) with user namespaces & WebKitGTK 4.1 |
+| **Linux (ARM64, aarch64) — gvx** | `gvx` (gVisor) sandbox (`websa-vm`) + zero-copy USB SHM | `Harogic-WebSA-Linux-arm64-vm.AppImage`<br>`Harogic-WebSA-Linux-arm64-vm.tar.zst` | ARM64 Linux (useful when `bwrap` is restricted or sandbox isolation is preferred) |
+| **Windows (x64, amd64)** | Windows WHPX `gvx` (gVisor) sandbox (`websa-vm.exe`) + USB bridge | `Harogic-WebSA-Windows-amd64.zip` | Windows 10/11 x64 with **Windows Hypervisor Platform (WHPX)** & WebView2 |
 
 All packages include the full `websad` DSP backend, WebSA frontend, neural noise-reduction models (ONNX Runtime), `SoapySDRServer` / `SoapyHarogic`, and companion decoders (`onair-server`, `websa-dtmb`, `websa-dtmb-ffmpeg`, `gnss-sdr`, `multimon-ng`, `rtl_433`).
+
+### Which Package Should I Choose?
+
+| Your Environment / Need | Recommended Download | Why |
+|---|---|---|
+| **macOS on Apple Silicon (M1–M4)** | `Harogic-WebSA-macOS-arm64.zip` | Self-contained `.app` bundle using Apple HVF `gvx` sandbox; no Docker or Homebrew needed. |
+| **Windows 10/11 (64-bit x86_64)** | `Harogic-WebSA-Windows-amd64.zip` | Self-contained desktop `.exe` with WHPX `gvx` sandbox and all 60+ decoders out of the box. |
+| **Linux x86_64 desktop** *(most users)* | `Harogic-WebSA-Linux-x86_64.AppImage` | Native `bwrap` backend gives lowest latency, direct host USB, and single-file portability. |
+| **Linux ARM64 desktop / SBC** *(most users)* | `Harogic-WebSA-Linux-arm64.AppImage` | Native `bwrap` backend built for `aarch64` Linux (Raspberry Pi 5, Jetson, ARM laptops). |
+| **Linux where `bwrap` / user namespaces are blocked** *(or strict sandbox wanted)* | `Harogic-WebSA-Linux-<arch>-vm.AppImage` | Runs inside the `gvx` (gVisor) sandbox (`websa-vm`), avoiding `bwrap` namespace restrictions. |
+| **Linux without FUSE, or preferring manual unpack** | `Harogic-WebSA-Linux-<arch>[-vm].tar.zst` | Plain directory archive (no FUSE mount required) and includes `usb/70-websa-analyzers.rules`. |
 
 ---
 
@@ -51,14 +64,14 @@ All packages include the full `websad` DSP backend, WebSA frontend, neural noise
    ```
 3. Connect your HAROGIC SAN-90 and double-click **Harogic WebSA.app**. No Docker Desktop or Homebrew installation is required.
 
-### Linux (x86_64)
+### Linux (x86_64 / ARM64)
 1. Install the USB udev rule once so non-root users can open HAROGIC analyzers:
    ```bash
    sudo install -m 0644 linux/70-websa-analyzers.rules /etc/udev/rules.d/
    sudo udevadm control --reload-rules && sudo udevadm trigger
    ```
    *(The rule file is also bundled under `usb/70-websa-analyzers.rules` inside `.tar.zst` releases.)*
-2. Run the AppImage or extracted binary:
+2. Run the AppImage for your CPU architecture (`x86_64` or `arm64`) or extract the `.tar.zst` archive:
    ```bash
    chmod +x Harogic-WebSA-Linux-x86_64.AppImage
    ./Harogic-WebSA-Linux-x86_64.AppImage
@@ -85,9 +98,9 @@ flowchart LR
         Proxy["harogic-usb-proxy<br/>(libusb-1.0, zero-copy SHM / TCP)"]
         Rec["Host Storage<br/>~/Harogic-WebSA/Recordings"]
     end
-    subgraph Runtime["Execution Runtime (Native bwrap or websa-vm MicroVM)"]
+    subgraph Runtime["Execution Runtime (Native bwrap or websa-vm gvx sandbox)"]
         Websad["websad (Rust DSP + HTTP/WS)"]
-        SDK["HAROGIC HTRA SDK +<br/>libusb RPC Shim (MicroVM mode)"]
+        SDK["HAROGIC HTRA SDK +<br/>libusb RPC Shim (gvx mode)"]
         Dec["Companion Decoders &amp; SoapySDRServer<br/>(isolated child processes)"]
     end
     HW["HAROGIC SAN-90<br/>(USB 3.0)"]
@@ -118,13 +131,15 @@ make help
 # Build macOS Apple Silicon .app + .zip (works natively on macOS or cross-compiled from Linux)
 make macos-arm64
 
-# Build Linux x86_64 native AppImage + tar.zst
+# Build Linux x86_64 / ARM64 native AppImage + tar.zst
 make linux-x86_64
+make linux-arm64
 
-# Build Linux x86_64 MicroVM AppImage + tar.zst
+# Build Linux x86_64 / ARM64 gvx sandbox AppImage + tar.zst
 make linux-x86_64 LINUX_BACKEND=vm
+make linux-arm64 LINUX_BACKEND=vm
 
-# Build Windows x64 WHPX MicroVM zip (works natively on Windows or via cargo-xwin on Linux)
+# Build Windows x64 WHPX gvx zip (works natively on Windows or via cargo-xwin on Linux)
 make windows-amd64
 ```
 

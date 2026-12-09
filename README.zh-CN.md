@@ -3,11 +3,11 @@
 [English](README.md) | **简体中文**
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x86__64%20%7C%20Windows%20x64-informational.svg)](#平台支持)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x86__64%20%7C%20Linux%20arm64%20%7C%20Windows%20x64-informational.svg)](#平台支持)
 
 [Harogic WebSA](https://github.com/burgerwdev/harogic-websa) 的跨平台桌面应用与三端发布工程 —— 为 HAROGIC SAN 系列 USB 实时频谱分析仪提供开箱即用的桌面体验，集成了扫频频谱（SWP）、实时余辉频谱（RTA）、宽带 SDR 接收解调与 SoapyRemote 网络共享能力。
 
-本项目基于原生 **Tauri v2** 桌面外壳，结合 Linux 原生只读根文件系统（`bwrap`）与跨平台轻量虚拟机（`websa-vm` + 零拷贝 USB 共享内存桥接），无需 Docker 或手动配置运行环境即可直接使用全套数字/广播解码能力。
+本项目基于原生 **Tauri v2** 桌面外壳，结合 Linux 原生只读根文件系统（`bwrap`）与跨平台 gVisor `gvx` 沙箱运行时（`websa-vm` + 零拷贝 USB 共享内存桥接），无需 Docker 或手动配置运行环境即可直接使用全套数字/广播解码能力。
 
 ---
 
@@ -32,12 +32,25 @@
 
 | 平台 | 运行后端 | 发布资产 | 系统要求 |
 |---|---|---|---|
-| **macOS（Apple Silicon, arm64）** | Apple HVF 轻量虚拟机（`websa-vm`）+ 零拷贝 USB SHM | `Harogic-WebSA-macOS-arm64.zip` | macOS 13+，Apple Silicon（M1–M4） |
+| **macOS（Apple Silicon, arm64）** | Apple HVF `gvx`（gVisor）沙箱（`websa-vm`）+ 零拷贝 USB SHM | `Harogic-WebSA-macOS-arm64.zip` | macOS 13+，Apple Silicon（M1–M4） |
 | **Linux（x86_64）— 原生版** *(推荐)* | 宿主机原生内核 + `bwrap` 只读运行环境 | `Harogic-WebSA-Linux-x86_64.AppImage`<br>`Harogic-WebSA-Linux-x86_64.tar.zst` | x86_64 Linux，支持非特权用户命名空间与 WebKitGTK 4.1 |
-| **Linux（x86_64）— 轻量虚拟机版** | 轻量虚拟机（`websa-vm`）+ 零拷贝 USB SHM | `Harogic-WebSA-Linux-x86_64-vm.AppImage`<br>`Harogic-WebSA-Linux-x86_64-vm.tar.zst` | x86_64 Linux（适合受限命名空间或系统库差异较大的发行版） |
-| **Windows（x64, amd64）** | Windows WHPX 轻量虚拟机（`websa-vm.exe`）+ USB 桥接 | `Harogic-WebSA-Windows-amd64.zip` | Windows 10/11 x64，开启 **Windows 虚拟机监控程序平台（WHPX）** 与 WebView2 |
+| **Linux（x86_64）— gvx 沙箱版** | `gvx`（gVisor）沙箱（`websa-vm`）+ 零拷贝 USB SHM | `Harogic-WebSA-Linux-x86_64-vm.AppImage`<br>`Harogic-WebSA-Linux-x86_64-vm.tar.zst` | x86_64 Linux（适合受限命名空间或系统库差异较大的发行版） |
+| **Linux（ARM64, aarch64）— 原生版** *(推荐)* | 宿主机原生内核 + `bwrap` 只读运行环境 | `Harogic-WebSA-Linux-arm64.AppImage`<br>`Harogic-WebSA-Linux-arm64.tar.zst` | ARM64 Linux（如树莓派 5、Jetson、ARM 笔记本），支持非特权用户命名空间与 WebKitGTK 4.1 |
+| **Linux（ARM64, aarch64）— gvx 沙箱版** | `gvx`（gVisor）沙箱（`websa-vm`）+ 零拷贝 USB SHM | `Harogic-WebSA-Linux-arm64-vm.AppImage`<br>`Harogic-WebSA-Linux-arm64-vm.tar.zst` | ARM64 Linux（适合 `bwrap` 受限或需要更强沙箱隔离的环境） |
+| **Windows（x64, amd64）** | Windows WHPX `gvx`（gVisor）沙箱（`websa-vm.exe`）+ USB 桥接 | `Harogic-WebSA-Windows-amd64.zip` | Windows 10/11 x64，开启 **Windows 虚拟机平台（WHPX）** 与 WebView2 |
 
 所有发行包均内置完整的 `websad` DSP 引擎、WebSA 前端、神经网络音频降噪模型（ONNX Runtime）、`SoapySDRServer` / `SoapyHarogic` 以及外置解码组件（`onair-server`、`websa-dtmb`、`websa-dtmb-ffmpeg`、`gnss-sdr`、`multimon-ng`、`rtl_433`）。
+
+### 各版本选择指南
+
+| 使用环境 / 需求 | 推荐下载 | 说明 |
+|---|---|---|
+| **macOS（Apple Silicon M1–M4）** | `Harogic-WebSA-macOS-arm64.zip` | 自包含 `.app` 应用，基于 Apple HVF `gvx` 沙箱，无需 Docker 或 Homebrew。 |
+| **Windows 10/11（64 位 x64）** | `Harogic-WebSA-Windows-amd64.zip` | 自包含桌面版 `.exe`，基于 WHPX `gvx` 沙箱，开箱内置全套 60+ 解码器。 |
+| **Linux x86_64 桌面** *(绝大多数用户)* | `Harogic-WebSA-Linux-x86_64.AppImage` | 原生 `bwrap` 后端延迟最低、直连宿主机 USB，单文件双击/直接运行最方便。 |
+| **Linux ARM64 桌面 / 开发板** *(绝大多数用户)* | `Harogic-WebSA-Linux-arm64.AppImage` | 面向 `aarch64` Linux（树莓派 5、Jetson、ARM 笔记本等）的原生 `bwrap` 单文件版本。 |
+| **Linux 禁用 `bwrap`/用户命名空间** *(或需要沙箱隔离)* | `Harogic-WebSA-Linux-<arch>-vm.AppImage` | 通过 `gvx`（gVisor）沙箱运行，绕过宿主 `bwrap` 权限限制（如部分企业安全策略/容器环境）。 |
+| **Linux 未安装 FUSE 或偏好手动解压部署** | `Harogic-WebSA-Linux-<arch>[-vm].tar.zst` | 普通目录归档，无需 FUSE 挂载，且内置 `usb/70-websa-analyzers.rules` 权限规则文件。 |
 
 ---
 
@@ -51,21 +64,21 @@
    ```
 3. 插入 HAROGIC SAN-90 并双击 **Harogic WebSA.app** 即可启动，无需 Docker Desktop 或 Homebrew。
 
-### Linux（x86_64）
+### Linux（x86_64 / ARM64）
 1. 首次使用前安装 USB udev 权限规则，允许普通用户直接访问频谱仪：
    ```bash
    sudo install -m 0644 linux/70-websa-analyzers.rules /etc/udev/rules.d/
    sudo udevadm control --reload-rules && sudo udevadm trigger
    ```
    *（该规则文件也一并打包在 `.tar.zst` 压缩包的 `usb/70-websa-analyzers.rules` 中。）*
-2. 赋予执行权限并运行 AppImage（或解压 `.tar.zst` 后运行 `./Harogic-WebSA`）：
+2. 根据 CPU 架构（`x86_64` 或 `arm64`）赋予执行权限并运行 AppImage（或解压 `.tar.zst` 后运行 `./Harogic-WebSA`）：
    ```bash
    chmod +x Harogic-WebSA-Linux-x86_64.AppImage
    ./Harogic-WebSA-Linux-x86_64.AppImage
    ```
 
 ### Windows（x64）
-1. 在“启用或关闭 Windows 功能”中勾选 **Windows 虚拟机监控程序平台（Windows Hypervisor Platform）**，按提示重启。
+1. 在“启用或关闭 Windows 功能”中勾选 **Windows 虚拟机平台**（Windows Hypervisor Platform），按提示重启。
 2. 解压 `Harogic-WebSA-Windows-amd64.zip` 并双击运行 `Harogic-WebSA.exe`。
 3. 若 `libusb` 提示无法访问设备，使用 [Zadig](https://zadig.akeo.ie/) 将 SAN-90 的 USB 接口一次性绑定为 **WinUSB** 驱动。
 
@@ -85,9 +98,9 @@ flowchart LR
         Proxy["harogic-usb-proxy<br/>(libusb-1.0 零拷贝 SHM / TCP)"]
         Rec["宿主机存储<br/>~/Harogic-WebSA/Recordings"]
     end
-    subgraph Runtime["执行运行时（Linux 原生 bwrap 或 websa-vm 轻量虚拟机）"]
+    subgraph Runtime["执行运行时（Linux 原生 bwrap 或 websa-vm gvx 沙箱）"]
         Websad["websad (Rust DSP + HTTP/WS)"]
-        SDK["HAROGIC HTRA SDK +<br/>libusb RPC Shim（虚拟机模式）"]
+        SDK["HAROGIC HTRA SDK +<br/>libusb RPC Shim（gvx 模式）"]
         Dec["外置解码器与 SoapySDRServer<br/>（独立子进程隔离）"]
     end
     HW["HAROGIC SAN-90<br/>(USB 3.0)"]
@@ -118,13 +131,15 @@ make help
 # 构建 macOS Apple Silicon .app 与 .zip（支持 macOS 原生构建或 Linux 交叉构建）
 make macos-arm64
 
-# 构建 Linux x86_64 原生版 AppImage 与 tar.zst
+# 构建 Linux x86_64 / ARM64 原生版 AppImage 与 tar.zst
 make linux-x86_64
+make linux-arm64
 
-# 构建 Linux x86_64 轻量虚拟机版 AppImage 与 tar.zst
+# 构建 Linux x86_64 / ARM64 gvx 沙箱版 AppImage 与 tar.zst
 make linux-x86_64 LINUX_BACKEND=vm
+make linux-arm64 LINUX_BACKEND=vm
 
-# 构建 Windows x64 WHPX 轻量虚拟机版 zip（支持 Windows 原生或 Linux 下 cargo-xwin 交叉构建）
+# 构建 Windows x64 WHPX gvx 沙箱版 zip（支持 Windows 原生或 Linux 下 cargo-xwin 交叉构建）
 make windows-amd64
 ```
 

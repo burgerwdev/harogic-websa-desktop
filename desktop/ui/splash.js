@@ -34,7 +34,7 @@
           "First launch: building offline EROFS image cache…",
           "Optimizing DSP & 60+ decoders (one-time ~5–15s; next launch ~1s)"
         ],
-        sandbox: ["Starting MicroVM hypervisor & zero-copy USB bridge…", "Allocating 32 MiB shared-memory ring buffer"],
+        sandbox: ["Starting gvx (gVisor) sandbox & zero-copy USB bridge…", "Allocating 32 MiB shared-memory ring buffer"],
         waiting_http: ["Waiting for WebSA DSP engine…", "Connecting to local API & WebSocket server"],
         ready: ["Harogic WebSA is ready", "Opening spectrum analyzer workspace…"]
       }
@@ -71,7 +71,7 @@
           "首次启动：正在构建离线 EROFS 镜像缓存…",
           "正在优化 DSP 与全量解码器（仅首次约 5–15 秒，后续启动仅需约 1 秒）"
         ],
-        sandbox: ["正在启动轻量虚拟机沙盒与零拷贝 USB 桥接…", "分配 32 MiB 共享内存环形缓冲区"],
+        sandbox: ["正在启动 gvx（gVisor）沙盒与零拷贝 USB 桥接…", "分配 32 MiB 共享内存环形缓冲区"],
         waiting_http: ["正在等待 WebSA 频谱引擎就绪…", "连接本地 HTTP / WebSocket 实时服务"],
         ready: ["Harogic WebSA 已就绪", "正在进入频谱分析工作台…"]
       }
@@ -320,7 +320,7 @@
       } else if ((ev.platformLabel || "").includes("HVF")) {
         teleStateEl.textContent = "BOOTING HVF";
       } else {
-        teleStateEl.textContent = "BOOTING VM";
+        teleStateEl.textContent = "BOOTING GVX";
       }
     } else {
       teleStateEl.textContent = "CHECKING";
@@ -440,7 +440,13 @@
     return Math.exp(-0.5 * d * d);
   }
 
+  let lastFrameAt = 0;
   function renderFrame(now) {
+    if (now - lastFrameAt < 32) {
+      requestAnimationFrame(renderFrame);
+      return;
+    }
+    lastFrameAt = now;
     const t = now * 0.001;
 
     // Smoothly interpolate progress display + elapsed seconds

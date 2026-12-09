@@ -4,7 +4,7 @@
 #include <unistd.h>
 
 /* Dual-mode container entrypoint (no /bin/sh required):
- * - When HAROGIC_USB_BRIDGE is set (MicroVM mode), prepends /usr/lib/harogic/bridge
+ * - When HAROGIC_USB_BRIDGE is set (gvx mode), prepends /usr/lib/harogic/bridge
  *   to LD_LIBRARY_PATH so libhtraapi.so.0 and libwebsa_san90_sdk_session.so
  *   resolve libusb-1.0.so.0 to the async RPC bridge shim.
  * - Otherwise (native Docker/Podman/OrbStack/WSL2 with /dev/bus/usb), uses

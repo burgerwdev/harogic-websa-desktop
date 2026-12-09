@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -86,7 +86,7 @@ pub fn platform_badge_label(backend: &str) -> String {
         "native" => format!("{os_arch} · Native"),
         _ if cfg!(target_os = "macos") => format!("{os_arch} · HVF VM"),
         _ if cfg!(target_os = "windows") => format!("{os_arch} · WHPX VM"),
-        _ => format!("{os_arch} · MicroVM"),
+        _ => format!("{os_arch} · gvx"),
     }
 }
 
@@ -159,6 +159,10 @@ pub fn downloads_dir() -> PathBuf {
 }
 
 pub fn configure_background_command(cmd: &mut Command) {
+    // Detach stdin from any controlling TTY so placing the child in its own
+    // background process group (`process_group(0)`) never triggers SIGTTIN
+    // when runtimes like `websa-vm` (gvx) attach guest stdin from a terminal.
+    cmd.stdin(Stdio::null());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

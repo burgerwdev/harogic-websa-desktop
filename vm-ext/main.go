@@ -1,4 +1,4 @@
-// Binary websa-vm is the Harogic-enabled pure-Go MicroVM runner, bundling
+// Binary websa-vm is the Harogic-enabled pure-Go gvx (gVisor) runner, bundling
 // the harogic-usb-shm zero-copy shared-memory USB bridge extension.
 package main
 

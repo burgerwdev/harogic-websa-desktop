@@ -12,7 +12,7 @@ WEBSA_REPO ?= https://github.com/burgerwdev/harogic-websa.git
 WEBSA_REF ?=
 WEBSA_GITHUB_URL ?=
 
-# Backend selection (macOS uses MicroVM + Tauri; Linux defaults to native, Windows defaults to vm)
+# Backend selection (macOS uses gvx + Tauri; Linux defaults to native, Windows defaults to vm)
 BACKEND ?=
 LINUX_BACKEND ?= $(if $(BACKEND),$(BACKEND),native)
 LINUX_FORMAT ?= all
@@ -87,15 +87,15 @@ help:
 	@echo "====================================="
 	@echo ""
 	@echo "Release Targets:"
-	@echo "  make macos-arm64           Build macOS Apple Silicon .app + .zip (HVF MicroVM + Tauri)"
+	@echo "  make macos-arm64           Build macOS Apple Silicon .app + .zip (HVF gvx + Tauri)"
 	@echo "  make linux-x86_64          Build Linux x86_64 .AppImage + .tar.zst (default: native + Tauri)"
 	@echo "  make linux-x86_64-appimage Build Linux x86_64 single-file .AppImage only"
 	@echo "  make linux-arm64           Build Linux ARM64 .AppImage + .tar.zst (default: native + Tauri)"
 	@echo "  make linux-arm64-appimage  Build Linux ARM64 single-file .AppImage only"
-	@echo "  make windows-amd64         Build Windows x64 .zip (default: WHPX MicroVM + Tauri)"
-	@echo "  make windows-arm64         Build Windows ARM64 .zip (default: WHPX MicroVM + Tauri)"
+	@echo "  make windows-amd64         Build Windows x64 .zip (default: WHPX gvx + Tauri)"
+	@echo "  make windows-arm64         Build Windows ARM64 .zip (default: WHPX gvx + Tauri)"
 	@echo "  make all                   Build all targets in ALL_TARGETS using configured backends"
-	@echo "  make all-vm                Build all 5 platform bundles using MicroVM backend"
+	@echo "  make all-vm                Build all 5 platform bundles using gvx sandbox backend"
 	@echo ""
 	@echo "Utility & Cleanup Targets:"
 	@echo "  make deps                  Resolve/fetch harogic-websa and vendor HTRA SDK"
